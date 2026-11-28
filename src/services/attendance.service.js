@@ -17,23 +17,22 @@ class AttendanceService {
         markedBy: teacherId,
       });
 
-      // Both PRESENT and ABSENT deduct 1 credit (-1)
+      // Both PRESENT and ABSENT deduct 1 credit (-1) and credit teacher payout
       if (item.status === 'PRESENT' || item.status === 'ABSENT') {
         const reason = item.status === 'PRESENT' ? 'CLASS_ATTENDANCE' : 'UNEXCUSED_ABSENCE';
         await creditService.deductCreditForClass(item.studentId, attendance._id, reason);
         attendance.creditDeducted = true;
 
-        // Teacher payout is earned ONLY for attended classes (PRESENT)
-        if (item.status === 'PRESENT') {
-          await payoutService.recordTeacherEarning({
-            teacherId,
-            studentId: item.studentId,
-            groupId,
-            attendanceId: attendance._id,
-            classDate: new Date(classDate),
-          });
-          attendance.payoutCalculated = true;
-        }
+        // Teacher payout is earned in both cases (PRESENT and unexcused ABSENT)
+        await payoutService.recordTeacherEarning({
+          teacherId,
+          studentId: item.studentId,
+          groupId,
+          attendanceId: attendance._id,
+          classDate: new Date(classDate),
+          attendanceStatus: item.status,
+        });
+        attendance.payoutCalculated = true;
 
         await attendance.save();
       }

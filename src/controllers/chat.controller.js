@@ -11,6 +11,18 @@ const { successResponse, errorResponse } = require('../utils/response');
 const statusCodes = require('../constants/statusCodes');
 const logger = require('../utils/logger');
 
+const isAdminDevBridge = (req) => Boolean(req.user?.isDevAdmin || req.user?.isApiAdmin);
+
+const resolveAuthenticatedUserId = (req, bodyUserIdKey = 'userId') => {
+  if (req.user?.userId && req.user.userId !== 'dev_admin_id') {
+    return req.user.userId;
+  }
+  if (isAdminDevBridge(req)) {
+    return req.body?.[bodyUserIdKey] || req.user?.userId || null;
+  }
+  return null;
+};
+
 /**
  * Fetch messages for a specific group
  */
@@ -23,6 +35,9 @@ const getMessages = async (req, res, next) => {
       search = '',
       type = '',
       pinned = false,
+      after = '',
+      since = '',
+      before = '',
     } = req.query;
 
     const userId = req.user?.userId;
@@ -34,13 +49,21 @@ const getMessages = async (req, res, next) => {
       type,
       pinned,
       userId,
+      after: after || since,
+      before,
     });
 
     return successResponse(res, {
       messages: result.messages,
+      deletedIds: result.deletedIds || [],
+      delta: Boolean(result.delta),
+      serverTimestamp: result.serverTimestamp,
       pagination: result.pagination,
     });
   } catch (err) {
+    if (err.message && err.message.includes('Invalid "after"')) {
+      return errorResponse(res, err.message, statusCodes.BAD_REQUEST);
+    }
     next(err);
   }
 };
@@ -51,17 +74,48 @@ const getMessages = async (req, res, next) => {
 const sendMessage = async (req, res, next) => {
   try {
     const { groupId } = req.params;
+    const isAdminSession = isAdminDevBridge(req) || ['ADMIN', 'MANAGER'].includes((req.user?.role || '').toUpperCase());
+    const userId = resolveAuthenticatedUserId(req, 'senderId');
+    if (!userId && !isAdminSession) {
+      return errorResponse(res, 'Authentication required.', statusCodes.UNAUTHORIZED);
+    }
+
+    const clientTempId =
+      req.body?.clientTempId ||
+      req.body?.tempId ||
+      req.headers['x-idempotency-key'] ||
+      req.headers['idempotency-key'] ||
+      null;
+
     const senderContext = {
-      userId: req.user?.userId || req.body.senderId,
-      name: req.user?.name || req.body.senderName,
+      userId,
+      name: isAdminSession ? (req.body.senderName || req.user?.name) : (req.user?.name || req.body.senderName),
       avatarUrl: req.user?.avatarUrl || req.body.avatarUrl || req.body.senderAvatar,
       role: req.user?.role || req.body.role || 'STUDENT',
+      allowAdminFallback: isAdminDevBridge(req),
+      clientTempId,
     };
 
-    const message = await chatService.createMessage(groupId, req.body, senderContext);
-    return successResponse(res, { message }, 'Message sent.', statusCodes.CREATED);
+    const { message, deduplicated } = await chatService.createMessageWithStatus(groupId, req.body, senderContext);
+    return successResponse(
+      res,
+      { message, deduplicated: Boolean(deduplicated) },
+      deduplicated ? 'Message already synchronized.' : 'Message sent.',
+      deduplicated ? statusCodes.OK : statusCodes.CREATED
+    );
   } catch (err) {
-    if (err.message && (err.message.includes('disabled') || err.message.includes('not found'))) {
+    if (err.message && err.message.includes('authenticated sender')) {
+      return errorResponse(res, err.message, statusCodes.UNAUTHORIZED);
+    }
+    if (err.message && err.message.includes('Local device paths')) {
+      return errorResponse(res, err.message, statusCodes.BAD_REQUEST);
+    }
+    if (
+      err.message &&
+      (err.message.includes('disabled') ||
+        err.message.includes('no longer a member') ||
+        err.message.includes('not found'))
+    ) {
       const code = err.message.includes('not found') ? statusCodes.NOT_FOUND : statusCodes.FORBIDDEN;
       return errorResponse(res, err.message, code);
     }
@@ -76,11 +130,16 @@ const votePoll = async (req, res, next) => {
   try {
     const { messageId } = req.params;
     const { optionIndex = 0 } = req.body;
+    const userId = resolveAuthenticatedUserId(req);
+    if (!userId) {
+      return errorResponse(res, 'Authentication required.', statusCodes.UNAUTHORIZED);
+    }
+
     const voterData = {
-      userId: req.body.userId || req.user?.userId || 'dev_student_id',
-      name: req.body.name || req.body.userName || req.user?.name || '',
-      avatarUrl: req.body.avatarUrl || req.user?.avatarUrl || '',
-      role: (req.body.role || req.user?.role || 'STUDENT').toUpperCase(),
+      userId,
+      name: req.user?.name || req.body.name || req.body.userName || '',
+      avatarUrl: req.user?.avatarUrl || req.body.avatarUrl || '',
+      role: (req.user?.role || req.body.role || 'STUDENT').toUpperCase(),
     };
 
     const message = await chatService.votePoll(messageId, optionIndex, voterData);
@@ -101,8 +160,13 @@ const togglePollStatus = async (req, res, next) => {
   try {
     const { messageId } = req.params;
     const { closed = true } = req.body;
+    const userId = resolveAuthenticatedUserId(req);
+    if (!userId) {
+      return errorResponse(res, 'Authentication required.', statusCodes.UNAUTHORIZED);
+    }
+
     const userData = {
-      userId: req.user?.userId || req.body.userId,
+      userId,
       name: req.user?.name || req.body.userName,
       role: (req.user?.role || req.body.role || 'STUDENT').toUpperCase(),
     };
@@ -224,11 +288,15 @@ const getPollVoters = async (req, res, next) => {
 const markMessageAsRead = async (req, res, next) => {
   try {
     const { messageId } = req.params;
+    const userId = resolveAuthenticatedUserId(req);
+    if (!userId) {
+      return errorResponse(res, 'Authentication required.', statusCodes.UNAUTHORIZED);
+    }
     const readerData = {
-      userId: req.body.userId || req.user?.userId || 'dev_student_id',
-      name: req.body.name || req.body.userName || req.user?.name || '',
-      avatarUrl: req.body.avatarUrl || req.user?.avatarUrl || '',
-      role: (req.body.role || req.user?.role || 'STUDENT').toUpperCase(),
+      userId,
+      name: req.user?.name || req.body.name || req.body.userName || '',
+      avatarUrl: req.user?.avatarUrl || req.body.avatarUrl || '',
+      role: (req.user?.role || req.body.role || 'STUDENT').toUpperCase(),
     };
 
     const result = await chatService.markMessageAsRead(messageId, readerData);
@@ -247,11 +315,15 @@ const markMessageAsRead = async (req, res, next) => {
 const markGroupMessagesAsRead = async (req, res, next) => {
   try {
     const { groupId } = req.params;
+    const userId = resolveAuthenticatedUserId(req);
+    if (!userId) {
+      return errorResponse(res, 'Authentication required.', statusCodes.UNAUTHORIZED);
+    }
     const readerData = {
-      userId: req.body.userId || req.user?.userId || 'dev_student_id',
-      name: req.body.name || req.body.userName || req.user?.name || '',
-      avatarUrl: req.body.avatarUrl || req.user?.avatarUrl || '',
-      role: (req.body.role || req.user?.role || 'STUDENT').toUpperCase(),
+      userId,
+      name: req.user?.name || req.body.name || req.body.userName || '',
+      avatarUrl: req.user?.avatarUrl || req.body.avatarUrl || '',
+      role: (req.user?.role || req.body.role || 'STUDENT').toUpperCase(),
     };
 
     const result = await chatService.markGroupMessagesAsRead(groupId, readerData);
@@ -544,11 +616,17 @@ const bulkDeleteMessages = async (req, res, next) => {
 const bulkForwardMessages = async (req, res, next) => {
   try {
     const { messageIds = [], targetGroupIds = [] } = req.body;
+    const isAdminSession = isAdminDevBridge(req) || ['ADMIN', 'MANAGER'].includes((req.user?.role || '').toUpperCase());
+    const userId = resolveAuthenticatedUserId(req, 'senderId');
+    if (!userId && !isAdminSession) {
+      return errorResponse(res, 'Authentication required.', statusCodes.UNAUTHORIZED);
+    }
     const senderContext = {
-      userId: req.user?.userId || req.body.senderId,
-      name: req.user?.name || req.body.senderName,
+      userId,
+      name: isAdminSession ? (req.body.senderName || req.user?.name) : (req.user?.name || req.body.senderName),
       avatarUrl: req.user?.avatarUrl || req.body.avatarUrl || req.body.senderAvatar,
       role: req.user?.role || req.body.role || 'STUDENT',
+      allowAdminFallback: isAdminDevBridge(req),
     };
 
     const result = await chatService.bulkForwardMessages(messageIds, targetGroupIds, senderContext);
@@ -568,8 +646,12 @@ const reactToMessage = async (req, res, next) => {
   try {
     const { messageId } = req.params;
     const { emoji } = req.body;
+    const userId = resolveAuthenticatedUserId(req);
+    if (!userId) {
+      return errorResponse(res, 'Authentication required.', statusCodes.UNAUTHORIZED);
+    }
     const userData = {
-      userId: req.user?.userId || req.body.userId || 'dev_user',
+      userId,
       name: req.user?.name || req.body.userName || 'Member',
     };
 
@@ -589,8 +671,12 @@ const reactToMessage = async (req, res, next) => {
 const pinMessage = async (req, res, next) => {
   try {
     const { messageId } = req.params;
+    const userId = resolveAuthenticatedUserId(req);
+    if (!userId) {
+      return errorResponse(res, 'Authentication required.', statusCodes.UNAUTHORIZED);
+    }
     const userData = {
-      userId: req.user?.userId || req.body.userId,
+      userId,
       name: req.user?.name || req.body.userName,
       role: req.user?.role || req.body.role || 'STUDENT',
     };
@@ -662,11 +748,17 @@ const forwardMessage = async (req, res, next) => {
   try {
     const { messageId } = req.params;
     const { targetGroupIds = [] } = req.body;
+    const isAdminSession = isAdminDevBridge(req) || ['ADMIN', 'MANAGER'].includes((req.user?.role || '').toUpperCase());
+    const userId = resolveAuthenticatedUserId(req, 'senderId');
+    if (!userId && !isAdminSession) {
+      return errorResponse(res, 'Authentication required.', statusCodes.UNAUTHORIZED);
+    }
     const senderContext = {
-      userId: req.user?.userId || req.body.senderId,
-      name: req.user?.name || req.body.senderName,
+      userId,
+      name: isAdminSession ? (req.body.senderName || req.user?.name) : (req.user?.name || req.body.senderName),
       avatarUrl: req.user?.avatarUrl || req.body.avatarUrl || req.body.senderAvatar,
       role: req.user?.role || req.body.role || 'STUDENT',
+      allowAdminFallback: isAdminDevBridge(req),
     };
 
     const messages = await chatService.forwardMessage(messageId, targetGroupIds, senderContext);
@@ -708,9 +800,14 @@ const clearGroupChat = async (req, res, next) => {
 const scheduleMessage = async (req, res, next) => {
   try {
     const { groupId } = req.params;
+    const isAdminSession = isAdminDevBridge(req) || ['ADMIN', 'MANAGER'].includes((req.user?.role || '').toUpperCase());
+    const userId = resolveAuthenticatedUserId(req, 'senderId');
+    if (!userId && !isAdminSession) {
+      return errorResponse(res, 'Authentication required.', statusCodes.UNAUTHORIZED);
+    }
     const senderContext = {
-      userId: req.user?.userId || req.body.senderId,
-      name: req.user?.name || req.body.senderName,
+      userId,
+      name: isAdminSession ? (req.body.senderName || req.user?.name) : (req.user?.name || req.body.senderName),
       avatarUrl: req.user?.avatarUrl || req.body.avatarUrl || req.body.senderAvatar,
       role: req.user?.role || req.body.role || 'STUDENT',
     };

@@ -135,6 +135,11 @@ const MessageSchema = new mongoose.Schema(
         type: String,
       },
     ],
+    clientTempId: {
+      type: String,
+      default: null,
+      trim: true,
+    },
   },
   {
     timestamps: true,
@@ -142,8 +147,18 @@ const MessageSchema = new mongoose.Schema(
 );
 
 MessageSchema.index({ groupId: 1, createdAt: -1 });
+MessageSchema.index({ groupId: 1, updatedAt: -1 });
 MessageSchema.index({ groupId: 1, isPinned: 1 });
 MessageSchema.index({ groupId: 1, type: 1 });
+MessageSchema.index(
+  { groupId: 1, senderId: 1, clientTempId: 1 },
+  {
+    unique: true,
+    partialFilterExpression: {
+      clientTempId: { $type: 'string', $gt: '' },
+    },
+  }
+);
 MessageSchema.index({ text: 'text' });
 
 module.exports = mongoose.model('Message', MessageSchema);

@@ -2,6 +2,7 @@ const http = require('http');
 const app = require('./app');
 const env = require('./config/env');
 const connectDB = require('./config/db');
+const { initFirebase } = require('./config/firebase');
 const { initSocket } = require('./config/socket');
 const { setupSockets } = require('./sockets/socketHandler');
 
@@ -13,6 +14,7 @@ setupSockets(io);
 
 // Start server after attempting DB connection
 const startServer = async () => {
+  initFirebase();
   await connectDB();
 
   server.listen(env.port, () => {

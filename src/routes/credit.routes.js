@@ -6,6 +6,7 @@ const { authorize } = require('../middleware/role.middleware');
 const { ROLES } = require('../constants/roles');
 
 router.get('/my', authenticate, creditController.getStudentCredits);
+router.post('/renewal-request', authenticate, creditController.requestRenewal);
 router.get('/transactions', authenticate, authorize([ROLES.ADMIN, ROLES.MANAGER]), creditController.getAllTransactions);
 router.get('/student/:studentId', authenticate, authorize([ROLES.ADMIN, ROLES.MANAGER]), creditController.getStudentCredits);
 router.post('/adjust', authenticate, authorize([ROLES.ADMIN, ROLES.MANAGER]), creditController.adjustCredits);

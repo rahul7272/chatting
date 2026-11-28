@@ -1,5 +1,7 @@
 const { Server } = require('socket.io');
 const { WebSocketServer, WebSocket } = require('ws');
+const jwt = require('jsonwebtoken');
+const jwtConfig = require('./jwt');
 const env = require('./env');
 
 let io = null;
@@ -22,21 +24,33 @@ const initSocket = (httpServer) => {
 
   wss.on('connection', (ws, req) => {
     ws.rooms = new Set();
-    // Parse query params e.g. /ws?groupId=123
+    ws.userId = null;
+    ws.userRole = null;
+
+    // Secure token extraction and verification
     try {
       const url = new URL(req.url, 'http://localhost');
+      const token = url.searchParams.get('token') || (req.headers['authorization'] || '').replace(/^Bearer\s+/i, '');
+      if (token) {
+        try {
+          const decoded = jwt.verify(token, jwtConfig.secret);
+          ws.userId = decoded.userId;
+          ws.userRole = decoded.role;
+        } catch (_) {}
+      }
+
       const qGroupId = url.searchParams.get('groupId');
       if (qGroupId) {
         ws.rooms.add(qGroupId.toString());
         ws.groupId = qGroupId.toString();
       }
-      ws.userId = url.searchParams.get('userId') || null;
+      ws.isAuthenticated = Boolean(ws.userId);
       ws.userName = url.searchParams.get('userName') || url.searchParams.get('name') || null;
     } catch (e) {
       ws.groupId = null;
     }
 
-    console.log(`[WebSocket] Client connected via /ws. Active rooms: [${Array.from(ws.rooms).join(', ')}], Total clients: ${wss.clients.size}`);
+    console.log(`[WebSocket] Client connected via /ws. Auth=${ws.isAuthenticated}, Active rooms: [${Array.from(ws.rooms).join(', ')}], Total clients: ${wss.clients.size}`);
 
     ws.on('message', async (messageRaw) => {
       try {
@@ -48,8 +62,7 @@ const initSocket = (httpServer) => {
           const gid = payload.groupId.toString();
           ws.rooms.add(gid);
           ws.groupId = gid;
-          if (payload.userId) ws.userId = payload.userId;
-          if (payload.userName) ws.userName = payload.userName;
+          if (payload.userName && ws.isAuthenticated) ws.userName = payload.userName;
           console.log(`[WebSocket] Client joined room group:${gid}`);
           ws.send(JSON.stringify({ event: 'joined', groupId: gid }));
         } else if (payload.action === 'leave') {
@@ -65,70 +78,77 @@ const initSocket = (httpServer) => {
         } else if (payload.action === 'ping') {
           ws.send(JSON.stringify({ event: 'pong' }));
         } else if (payload.action === 'send_message' && (payload.groupId || ws.groupId)) {
+          if (!ws.userId) {
+            ws.send(JSON.stringify({ event: 'error', message: 'Authentication required to send messages.' }));
+            return;
+          }
           const targetGid = payload.groupId || ws.groupId;
           const senderContext = {
-            userId: ws.userId || payload.senderId || payload.userId,
+            userId: ws.userId,
             name: ws.userName || payload.senderName || payload.name,
             avatarUrl: payload.avatarUrl || payload.senderAvatar,
-            role: payload.role || 'STUDENT',
+            role: ws.userRole || 'STUDENT',
           };
           chatService.createMessage(targetGid, payload, senderContext).catch((err) => {
             console.warn('[WS send_message error]:', err.message);
           });
         } else if (payload.action === 'typing_start' && (payload.groupId || ws.groupId)) {
+          if (!ws.userId) return;
           const targetGid = payload.groupId || ws.groupId;
           broadcast(
             socketEvents.USER_TYPING,
             {
-              userId: ws.userId || payload.userId,
+              userId: ws.userId,
               userName: payload.userName || payload.name || ws.userName || 'Member',
               groupId: targetGid,
             },
             targetGid
           );
         } else if (payload.action === 'typing_stop' && (payload.groupId || ws.groupId)) {
+          if (!ws.userId) return;
           const targetGid = payload.groupId || ws.groupId;
           broadcast(
             socketEvents.USER_STOP_TYPING,
             {
-              userId: ws.userId || payload.userId,
+              userId: ws.userId,
               groupId: targetGid,
             },
             targetGid
           );
         } else if (payload.action === 'message_read' && payload.messageId) {
-          const uId = ws.userId || payload.userId;
-          if (uId) {
-            chatService.markMessageAsRead(payload.messageId, {
-              userId: uId,
-              name: payload.name || ws.userName || 'Member',
-              avatarUrl: payload.avatarUrl || '',
-              role: (payload.role || 'STUDENT').toUpperCase(),
-            }).catch((err) => {
-              console.warn('[WS message_read error]:', err.message);
-            });
-          }
+          if (!ws.userId) return;
+          chatService.markMessageAsRead(payload.messageId, {
+            userId: ws.userId,
+            name: payload.name || ws.userName || 'Member',
+            avatarUrl: payload.avatarUrl || '',
+            role: (ws.userRole || 'STUDENT').toUpperCase(),
+          }).catch((err) => {
+            console.warn('[WS message_read error]:', err.message);
+          });
         } else if (payload.action === 'reaction' && payload.messageId && payload.emoji) {
+          if (!ws.userId) return;
           chatService.toggleReaction(payload.messageId, payload.emoji, {
-            userId: ws.userId || payload.userId,
+            userId: ws.userId,
             name: payload.name || ws.userName || 'Member',
           }).catch((err) => {
             console.warn('[WS reaction error]:', err.message);
           });
         } else if (payload.action === 'vote_poll' && payload.messageId && payload.optionIndex !== undefined) {
+          if (!ws.userId) return;
           chatService.votePoll(payload.messageId, payload.optionIndex, {
-            userId: ws.userId || payload.userId,
+            userId: ws.userId,
             name: payload.name || ws.userName || 'Member',
             avatarUrl: payload.avatarUrl || '',
-            role: payload.role || 'STUDENT',
+            role: ws.userRole || 'STUDENT',
           }).catch((err) => {
             console.warn('[WS vote_poll error]:', err.message);
           });
         } else if (payload.action === 'pin_message' && payload.messageId) {
+          if (!ws.userId) return;
           chatService.togglePin(payload.messageId, {
-            userId: ws.userId || payload.userId,
-            name: payload.name || ws.userName || 'Admin',
-            role: payload.role || 'ADMIN',
+            userId: ws.userId,
+            name: payload.name || ws.userName || 'Member',
+            role: ws.userRole || 'STUDENT',
           }).catch((err) => {
             console.warn('[WS pin_message error]:', err.message);
           });

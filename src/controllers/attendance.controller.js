@@ -88,6 +88,13 @@ const markAttendance = async (req, res, next) => {
     // RESTRICTION: Teachers can only update attendance for today or yesterday (last 1 day)
     const isTeacher = userRole === ROLES.TEACHER;
     if (isTeacher) {
+      // 1. Verify batch teacher assignment authorization (Anti-IDOR)
+      const isAssigned = (group.teacherId && group.teacherId.toString() === userId.toString()) ||
+        (Array.isArray(group.teachers) && group.teachers.some(t => (t._id || t).toString() === userId.toString()));
+      if (!isAssigned) {
+        return errorResponse(res, 'Access denied: You are not assigned as the instructor for this batch.', statusCodes.FORBIDDEN);
+      }
+
       const todayStr = new Date().toISOString().split('T')[0];
       const todayDate = new Date(`${todayStr}T00:00:00.000Z`);
       const diffTime = todayDate.getTime() - normalizedClassDate.getTime();
@@ -261,8 +268,8 @@ const markAttendance = async (req, res, next) => {
         // 1 credit was already deducted for this session; balance does not change.
 
         // 2. Teacher Compensation Lifecycle
-        // Teacher earns payout ONLY for attended classes (PRESENT)
-        if (newStatus === 'PRESENT') {
+        // Teacher earns payout in BOTH cases: PRESENT and unexcused ABSENT
+        if (isNowDeductible) {
           const activeTeacherId = attendance.teacherId || teacherId;
           await payoutService.recordTeacherEarning({
             teacherId: activeTeacherId,
@@ -270,13 +277,16 @@ const markAttendance = async (req, res, next) => {
             groupId,
             attendanceId: attendance._id,
             classDate: normalizedClassDate,
+            attendanceStatus: newStatus,
           });
           attendance.payoutCalculated = true;
 
-          if (oldStatus !== 'PRESENT' && mongoose.Types.ObjectId.isValid(userId)) {
+          if (isCreditExempt(oldStatus) && mongoose.Types.ObjectId.isValid(userId)) {
             await AuditLog.create({
               actorId: userId,
-              action: 'ATTENDANCE_MARKED_PRESENT_PAYOUT_GENERATED',
+              action: newStatus === 'PRESENT'
+                ? 'ATTENDANCE_MARKED_PRESENT_PAYOUT_GENERATED'
+                : 'ATTENDANCE_MARKED_ABSENT_PAYOUT_GENERATED',
               entity: 'Attendance',
               entityId: attendance._id,
               oldValue: { status: oldStatus },
@@ -285,8 +295,8 @@ const markAttendance = async (req, res, next) => {
               userAgent: req.get('user-agent') || '',
             }).catch(() => null);
           }
-        } else if (oldStatus === 'PRESENT' && newStatus !== 'PRESENT') {
-          // Switching from PRESENT to ABSENT or LEAVE/EXCUSED: reverse the teacher payout
+        } else if (isNowExempt && isCreditDeductible(oldStatus)) {
+          // Switching from PRESENT or ABSENT to LEAVE/EXCUSED: reverse the teacher payout
           await payoutService.reverseTeacherEarning(attendance._id, 'ATTENDANCE_CORRECTION');
           attendance.payoutCalculated = false;
 
@@ -347,20 +357,17 @@ const markAttendance = async (req, res, next) => {
 
             attendance.creditDeducted = true;
 
-            // Teacher payout is earned ONLY when student is PRESENT
-            if (newStatus === 'PRESENT') {
-              const activeTeacherId = attendance.teacherId || teacherId;
-              await payoutService.recordTeacherEarning({
-                teacherId: activeTeacherId,
-                studentId: student._id,
-                groupId,
-                attendanceId: attendance._id,
-                classDate: normalizedClassDate,
-              });
-              attendance.payoutCalculated = true;
-            } else {
-              attendance.payoutCalculated = false;
-            }
+            // Teacher payout is earned in BOTH cases: PRESENT and unexcused ABSENT
+            const activeTeacherId = attendance.teacherId || teacherId;
+            await payoutService.recordTeacherEarning({
+              teacherId: activeTeacherId,
+              studentId: student._id,
+              groupId,
+              attendanceId: attendance._id,
+              classDate: normalizedClassDate,
+              attendanceStatus: newStatus,
+            });
+            attendance.payoutCalculated = true;
 
             // Audit log the attendance creation
             if (mongoose.Types.ObjectId.isValid(userId)) {
@@ -368,11 +375,11 @@ const markAttendance = async (req, res, next) => {
                 actorId: userId,
                 action: newStatus === 'PRESENT'
                   ? 'ATTENDANCE_MARKED_PRESENT_PAYOUT_GENERATED'
-                  : 'ATTENDANCE_MARKED_ABSENT_CREDIT_DEDUCTED',
+                  : 'ATTENDANCE_MARKED_ABSENT_PAYOUT_GENERATED',
                 entity: 'Attendance',
                 entityId: attendance._id,
                 oldValue: null,
-                newValue: { status: newStatus, creditDeducted: true, payoutStatus: newStatus === 'PRESENT' ? 'PENDING' : 'NONE' },
+                newValue: { status: newStatus, creditDeducted: true, payoutStatus: 'PENDING' },
                 ipAddress: req.ip || '',
                 userAgent: req.get('user-agent') || '',
               }).catch(() => null);
@@ -458,6 +465,9 @@ const getGroupAttendance = async (req, res, next) => {
       return errorResponse(res, 'Group not found.', statusCodes.NOT_FOUND);
     }
 
+    const callerRole = (req.user?.role || '').toUpperCase();
+    const isStudent = callerRole === ROLES.STUDENT;
+
     // Reliably resolve all enrolled students with their current enrolledCreditBalance
     const rawStudentIds = Array.isArray(group.studentIds) ? group.studentIds : [];
     const resolvedStudents = [];
@@ -466,14 +476,22 @@ const getGroupAttendance = async (req, res, next) => {
       if (!sId) continue;
       const sDoc = await findStudent(sId);
       if (sDoc) {
+        const isSelf = sDoc._id.toString() === req.user?.userId?.toString();
+        // Mask privacy-sensitive contact info and balances from other students
+        const rawPhone = sDoc.phoneNumber || sDoc.phone || '';
+        const rawEmail = sDoc.email || '';
+        const displayPhone = (!isStudent || isSelf) ? rawPhone : (rawPhone.length > 5 ? `${rawPhone.slice(0, 3)}****${rawPhone.slice(-2)}` : '');
+        const displayEmail = (!isStudent || isSelf) ? rawEmail : '';
+        const displayBalance = (!isStudent || isSelf) ? (sDoc.enrolledCreditBalance ?? 0) : 0;
+
         resolvedStudents.push({
           _id: sDoc._id.toString(),
           id: sDoc._id.toString(),
           name: sDoc.name || 'Student',
-          phoneNumber: sDoc.phoneNumber || sDoc.phone || '',
-          email: sDoc.email || '',
+          phoneNumber: displayPhone,
+          email: displayEmail,
           avatarUrl: sDoc.avatarUrl || sDoc.avatar || '',
-          enrolledCreditBalance: sDoc.enrolledCreditBalance ?? 0,
+          enrolledCreditBalance: displayBalance,
           studentLevel: sDoc.studentLevel || 'Beginner',
         });
       } else {

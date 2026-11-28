@@ -1,8 +1,9 @@
-const { admin } = require('../config/firebase');
+const { initFirebase, admin } = require('../config/firebase');
 const logger = require('../utils/logger');
 const User = require('../models/User');
 const Student = require('../models/Student');
 const Teacher = require('../models/Teacher');
+const Admin = require('../models/Admin');
 
 class FcmService {
   /**
@@ -174,12 +175,16 @@ class FcmService {
    */
   async registerToken(userId, role, token) {
     if (!token || typeof token !== 'string') return;
+    initFirebase();
 
     try {
       if (userId) {
-        await User.findByIdAndUpdate(userId, { $addToSet: { fcmTokens: token } }).catch(() => {});
-        await Student.findByIdAndUpdate(userId, { $addToSet: { fcmTokens: token } }).catch(() => {});
-        await Teacher.findByIdAndUpdate(userId, { $addToSet: { fcmTokens: token } }).catch(() => {});
+        await Promise.all([
+          User.findByIdAndUpdate(userId, { $addToSet: { fcmTokens: token } }).catch(() => {}),
+          Student.findByIdAndUpdate(userId, { $addToSet: { fcmTokens: token } }).catch(() => {}),
+          Teacher.findByIdAndUpdate(userId, { $addToSet: { fcmTokens: token } }).catch(() => {}),
+          Admin.findByIdAndUpdate(userId, { $addToSet: { fcmTokens: token } }).catch(() => {}),
+        ]);
       }
 
       // Subscribe token to topics if Firebase is active
@@ -194,6 +199,37 @@ class FcmService {
       }
     } catch (e) {
       logger.warn(`[FCM Token Registration Warning]: ${e.message}`);
+    }
+  }
+
+  /**
+   * Unregister a device FCM token during logout so notifications stop for that account
+   */
+  async unregisterToken(userId, token) {
+    if (!token || typeof token !== 'string') return;
+    try {
+      const cleanToken = token.trim();
+      if (!cleanToken) return;
+
+      if (userId) {
+        await Promise.all([
+          User.findByIdAndUpdate(userId, { $pull: { fcmTokens: cleanToken } }).catch(() => {}),
+          Student.findByIdAndUpdate(userId, { $pull: { fcmTokens: cleanToken } }).catch(() => {}),
+          Teacher.findByIdAndUpdate(userId, { $pull: { fcmTokens: cleanToken } }).catch(() => {}),
+          Admin.findByIdAndUpdate(userId, { $pull: { fcmTokens: cleanToken } }).catch(() => {}),
+        ]);
+      }
+
+      initFirebase();
+      if (admin.apps && admin.apps.length > 0) {
+        await Promise.all([
+          admin.messaging().unsubscribeFromTopic([cleanToken], 'students').catch(() => {}),
+          admin.messaging().unsubscribeFromTopic([cleanToken], 'teachers').catch(() => {}),
+        ]);
+      }
+      logger.info(`[FCM] Device token unregistered on sign-out for user: ${userId || 'unknown'}`);
+    } catch (e) {
+      logger.warn(`[FCM Token Unregister Warning]: ${e.message}`);
     }
   }
 

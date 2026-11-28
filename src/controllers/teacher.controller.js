@@ -1,6 +1,7 @@
 const path = require('path');
 const fs = require('fs');
 const Teacher = require('../models/Teacher');
+const { normalizeCanonicalPhone } = require('../utils/userLocator');
 const { successResponse, errorResponse } = require('../utils/response');
 const statusCodes = require('../constants/statusCodes');
 
@@ -106,13 +107,36 @@ const listTeachers = async (req, res, next) => {
       ];
     }
 
+    const callerRole = (req.user?.role || '').toUpperCase();
+    const isAdmin = ['ADMIN', 'MANAGER'].includes(callerRole);
+
+    let query = Teacher.find(filter).sort({ createdAt: -1 }).limit(Number(limit)).lean();
+    if (!isAdmin) {
+      query = query.select('-hourlyOrClassRate -commissionPercentage -notes -alternativePhoneNumber -alternativeEmail -bankDetails');
+    }
+
     const [teachers, total] = await Promise.all([
-      Teacher.find(filter).sort({ createdAt: -1 }).limit(Number(limit)),
+      query,
       Teacher.countDocuments(filter),
     ]);
 
+    let sanitizedTeachers = teachers;
+    if (!isAdmin) {
+      sanitizedTeachers = teachers.map((t) => {
+        const obj = { ...t };
+        delete obj.hourlyOrClassRate;
+        delete obj.commissionPercentage;
+        delete obj.payoutType;
+        delete obj.notes;
+        delete obj.alternativePhoneNumber;
+        delete obj.alternativeEmail;
+        delete obj.bankDetails;
+        return obj;
+      });
+    }
+
     return successResponse(res, {
-      teachers,
+      teachers: sanitizedTeachers,
       total,
       pagination: {
         page: Number(page),
@@ -129,11 +153,32 @@ const listTeachers = async (req, res, next) => {
 // Get single teacher by ID
 const getTeacherById = async (req, res, next) => {
   try {
-    const teacher = await Teacher.findById(req.params.id);
+    const callerRole = (req.user?.role || '').toUpperCase();
+    const isAdmin = ['ADMIN', 'MANAGER'].includes(callerRole);
+
+    let query = Teacher.findById(req.params.id).lean();
+    if (!isAdmin) {
+      query = query.select('-hourlyOrClassRate -commissionPercentage -notes -alternativePhoneNumber -alternativeEmail -bankDetails');
+    }
+    const teacher = await query;
     if (!teacher) {
       return errorResponse(res, 'Teacher not found.', statusCodes.NOT_FOUND);
     }
-    return successResponse(res, { teacher });
+
+    let sanitizedTeacher = teacher;
+    if (!isAdmin) {
+      const obj = { ...teacher };
+      delete obj.hourlyOrClassRate;
+      delete obj.commissionPercentage;
+      delete obj.payoutType;
+      delete obj.notes;
+      delete obj.alternativePhoneNumber;
+      delete obj.alternativeEmail;
+      delete obj.bankDetails;
+      sanitizedTeacher = obj;
+    }
+
+    return successResponse(res, { teacher: sanitizedTeacher });
   } catch (err) {
     next(err);
   }
@@ -268,6 +313,7 @@ const updateTeacher = async (req, res, next) => {
         delete updateData.phoneNumber;
       } else {
         updateData.phoneNumber = updateData.phoneNumber.trim();
+        updateData.normalizedPhone = normalizeCanonicalPhone(updateData.phoneNumber);
       }
     }
 

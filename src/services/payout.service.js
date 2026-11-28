@@ -28,7 +28,7 @@ class PayoutService {
    * Example: ₹800 ÷ 8 = ₹100 per class. At 50% commission = ₹50 per attended class.
    * If teacher has Fixed Class Rate: Payout = Fixed Rate
    */
-  async recordTeacherEarning({ teacherId, studentId, groupId, attendanceId, classDate }) {
+  async recordTeacherEarning({ teacherId, studentId, groupId, attendanceId, classDate, attendanceStatus = 'PRESENT' }) {
     if (!attendanceId) throw new Error('attendanceId is required to record teacher payout');
 
     const [student, teacher] = await Promise.all([
@@ -49,13 +49,14 @@ class PayoutService {
     // 3. Compute Net Payout Amount & Human-readable Audit Formula
     let calculatedAmount = 0;
     let calculationFormula = '';
+    const statusTag = attendanceStatus === 'ABSENT' ? ' [Absent - Billable]' : ' [Present]';
 
     if (isFixedClassRate) {
       calculatedAmount = teacher?.hourlyOrClassRate ? Number(teacher.hourlyOrClassRate) : 500;
-      calculationFormula = `₹${calculatedAmount} Fixed Rate / Session`;
+      calculationFormula = `₹${calculatedAmount} Fixed Rate / Session${statusTag}`;
     } else {
       calculatedAmount = Math.round((effectiveClassFee * commissionPercent) / 100);
-      calculationFormula = `(₹${studentFee} ÷ ${totalClasses}) × ${commissionPercent}% = ₹${calculatedAmount}`;
+      calculationFormula = `(₹${studentFee} ÷ ${totalClasses}) × ${commissionPercent}% = ₹${calculatedAmount}${statusTag}`;
     }
 
     // 4. Normalize IDs for robust querying & upserting
@@ -80,6 +81,7 @@ class PayoutService {
           commissionPercent,
           calculatedAmount,
           calculationFormula,
+          attendanceStatus,
           classDate: classDate ? new Date(classDate) : new Date(),
           status: 'PENDING',
         },
@@ -133,7 +135,10 @@ class PayoutService {
   async validateTeacherPayouts({ teacherId, startDate, endDate } = {}) {
     const filter = { status: 'PENDING' };
     if (teacherId && teacherId !== 'ALL') {
-      filter.teacherId = teacherId;
+      const tIdObj = mongoose.Types.ObjectId.isValid(teacherId)
+        ? [teacherId.toString(), new mongoose.Types.ObjectId(teacherId)]
+        : [teacherId.toString()];
+      filter.teacherId = { $in: tIdObj };
     }
     if (startDate || endDate) {
       filter.classDate = {};
@@ -155,28 +160,76 @@ class PayoutService {
   /**
    * 4. Process Batch Payout Disbursement
    * Transitions VALIDATED/PENDING records to PROCESSED with a unique Batch ID
+   * Supports explicit ledgerIds array OR teacherId (disburses all unpaid ledger entries for that teacher)
    */
-  async markBatchProcessed({ ledgerIds, payoutBatchId, paymentMethod = 'BANK_TRANSFER', paymentReference = '', notes = '' }) {
-    if (!Array.isArray(ledgerIds) || ledgerIds.length === 0) return { modifiedCount: 0 };
+  async markBatchProcessed({
+    ledgerIds,
+    teacherId,
+    startDate,
+    endDate,
+    payoutBatchId,
+    paymentMethod = 'BANK_TRANSFER',
+    paymentReference = '',
+    notes = '',
+  }) {
+    let targetIds = Array.isArray(ledgerIds) ? [...ledgerIds] : [];
 
-    const batchId = payoutBatchId || `PAYOUT-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${Math.random().toString(36).substring(2, 7).toUpperCase()}`;
+    // If teacherId is provided without explicit ledgerIds, find all unpaid records for this teacher
+    if (targetIds.length === 0 && teacherId) {
+      const tIdObj = mongoose.Types.ObjectId.isValid(teacherId)
+        ? [teacherId.toString(), new mongoose.Types.ObjectId(teacherId)]
+        : [teacherId.toString()];
 
-    const result = await TeacherLedger.updateMany(
-      { _id: { $in: ledgerIds } },
-      {
-        $set: {
-          status: 'PROCESSED',
-          payoutBatchId: batchId,
-          paymentMethod,
-          paymentReference,
-          notes,
-          processedAt: new Date(),
-        },
+      const query = {
+        teacherId: { $in: tIdObj },
+        status: { $in: ['PENDING', 'VALIDATED'] },
+      };
+      if (startDate || endDate) {
+        query.classDate = {};
+        if (startDate) query.classDate.$gte = new Date(startDate);
+        if (endDate) {
+          const e = new Date(endDate);
+          e.setHours(23, 59, 59, 999);
+          query.classDate.$lte = e;
+        }
       }
+      const pendingRecords = await TeacherLedger.find(query, '_id').lean();
+      targetIds = pendingRecords.map((r) => r._id);
+    }
+
+    if (!Array.isArray(targetIds) || targetIds.length === 0) {
+      return { modifiedCount: 0, totalAmount: 0, batchId: null };
+    }
+
+    const targetObjIds = targetIds.map((id) =>
+      mongoose.Types.ObjectId.isValid(id) ? new mongoose.Types.ObjectId(id) : id
     );
+    const idFilter = {
+      $or: [{ _id: { $in: targetObjIds } }, { _id: { $in: targetIds.map(String) } }],
+    };
+
+    // Calculate total amount being disbursed
+    const recordsToDisburse = await TeacherLedger.find(idFilter, 'calculatedAmount').lean();
+    const totalAmount = recordsToDisburse.reduce((sum, r) => sum + (Number(r.calculatedAmount) || 0), 0);
+
+    const batchId =
+      payoutBatchId ||
+      `PAYOUT-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${Math.random().toString(36).substring(2, 7).toUpperCase()}`;
+
+    const result = await TeacherLedger.updateMany(idFilter, {
+      $set: {
+        status: 'PROCESSED',
+        payoutBatchId: batchId,
+        paymentMethod,
+        paymentReference,
+        notes,
+        processedAt: new Date(),
+      },
+    });
 
     return {
       batchId,
+      totalAmount,
       modifiedCount: result.modifiedCount || result.nModified || 0,
     };
   }
@@ -241,87 +294,170 @@ class PayoutService {
   }
 
   /**
-   * 6. Aggregated Per-Teacher Payout Summary
+   * 6. Aggregated Per-Teacher Payout Summary with Complete Per-Batch Breakdown
+   * Groups classes, sessions, and revenue by Teacher AND by each Batch they teach
    */
   async getTeachersSummary(filter = {}) {
-    const records = await TeacherLedger.find(filter).lean();
-    const teacherMap = new Map();
+    const records = await TeacherLedger.find(filter)
+      .sort({ classDate: -1, createdAt: -1 })
+      .lean();
 
-    records.forEach((r) => {
-      const tId = r.teacherId?.toString() || 'unknown';
-      if (!teacherMap.has(tId)) {
-        teacherMap.set(tId, {
-          teacherId: tId,
-          pendingAmount: 0,
-          pendingCount: 0,
-          validatedAmount: 0,
-          validatedCount: 0,
-          processedAmount: 0,
-          processedCount: 0,
-          reversedAmount: 0,
-          reversedCount: 0,
-          totalEarned: 0,
-          totalSessions: 0,
-          batchIds: new Set(),
-          classIds: new Set(),
-        });
-      }
+    const studentIds = [...new Set(records.map((r) => r.studentId?.toString()).filter(Boolean))];
 
-      const item = teacherMap.get(tId);
-      const amt = Number(r.calculatedAmount) || 0;
-
-      if (r.status === 'PENDING') {
-        item.pendingAmount += amt;
-        item.pendingCount += 1;
-      } else if (r.status === 'VALIDATED') {
-        item.validatedAmount += amt;
-        item.validatedCount += 1;
-      } else if (r.status === 'PROCESSED') {
-        item.processedAmount += amt;
-        item.processedCount += 1;
-      } else if (r.status === 'REVERSED') {
-        item.reversedAmount += amt;
-        item.reversedCount += 1;
-      }
-
-      if (r.status !== 'REVERSED' && r.status !== 'CANCELLED') {
-        item.totalEarned += amt;
-        item.totalSessions += 1;
-        if (r.groupId) item.batchIds.add(r.groupId.toString());
-        const dateStr = r.classDate ? new Date(r.classDate).toISOString().split('T')[0] : 'date';
-        const gId = r.groupId?.toString() || 'group';
-        item.classIds.add(`${dateStr}__${gId}`);
-      }
-    });
-
-    // Hydrate all registered teachers in the academy
-    const [allTeachers, allTeacherUsers] = await Promise.all([
+    // Hydrate all registered teachers, groups, and students in parallel
+    const [allTeachers, allTeacherUsers, allGroups, allStudentsS, allStudentsU] = await Promise.all([
       Teacher.find({}).lean().catch(() => []),
       User.find({ role: 'teacher' }).lean().catch(() => []),
+      Group.find({}).lean().catch(() => []),
+      Student.find({ _id: { $in: studentIds } }).lean().catch(() => []),
+      User.find({ _id: { $in: studentIds } }).lean().catch(() => []),
     ]);
+
+    const groupMap = new Map();
+    allGroups.forEach((g) => groupMap.set(g._id.toString(), g));
+
+    const studentMap = new Map();
+    allStudentsU.forEach((s) => studentMap.set(s._id.toString(), s));
+    allStudentsS.forEach((s) => studentMap.set(s._id.toString(), { ...studentMap.get(s._id.toString()), ...s }));
 
     const identityMap = new Map();
     allTeacherUsers.forEach((u) => identityMap.set(u._id.toString(), u));
     allTeachers.forEach((t) => identityMap.set(t._id.toString(), { ...identityMap.get(t._id.toString()), ...t }));
 
+    const teacherMap = new Map();
+
+    const createTeacherBucket = (tId) => ({
+      teacherId: tId,
+      pendingAmount: 0,
+      pendingCount: 0,
+      validatedAmount: 0,
+      validatedCount: 0,
+      processedAmount: 0,
+      processedCount: 0,
+      reversedAmount: 0,
+      reversedCount: 0,
+      totalEarned: 0,
+      totalSessions: 0,
+      classesSet: new Set(),
+      batchesMap: new Map(),
+    });
+
+    const createBatchBucket = (gId) => ({
+      groupId: gId,
+      classesSet: new Set(),
+      sessionsCount: 0,
+      pendingAmount: 0,
+      pendingCount: 0,
+      validatedAmount: 0,
+      validatedCount: 0,
+      processedAmount: 0,
+      processedCount: 0,
+      reversedAmount: 0,
+      reversedCount: 0,
+      totalEarned: 0,
+      classesMap: new Map(),
+    });
+
+    records.forEach((r) => {
+      const tId = r.teacherId?.toString() || 'unknown';
+      if (tId === 'unknown') return;
+
+      if (!teacherMap.has(tId)) {
+        teacherMap.set(tId, createTeacherBucket(tId));
+      }
+      const tItem = teacherMap.get(tId);
+      const amt = Number(r.calculatedAmount) || 0;
+      const gId = r.groupId?.toString() || 'unassigned';
+      const dateStr = r.classDate ? new Date(r.classDate).toISOString().split('T')[0] : 'date';
+
+      // Overall teacher totals
+      if (r.status === 'PENDING') {
+        tItem.pendingAmount += amt;
+        tItem.pendingCount += 1;
+      } else if (r.status === 'VALIDATED') {
+        tItem.validatedAmount += amt;
+        tItem.validatedCount += 1;
+      } else if (r.status === 'PROCESSED') {
+        tItem.processedAmount += amt;
+        tItem.processedCount += 1;
+      } else if (r.status === 'REVERSED') {
+        tItem.reversedAmount += amt;
+        tItem.reversedCount += 1;
+      }
+
+      if (r.status !== 'REVERSED' && r.status !== 'CANCELLED') {
+        tItem.totalEarned += amt;
+        tItem.totalSessions += 1;
+        tItem.classesSet.add(`${dateStr}__${gId}`);
+      }
+
+      // Batch level aggregation
+      if (!tItem.batchesMap.has(gId)) {
+        tItem.batchesMap.set(gId, createBatchBucket(gId));
+      }
+      const bItem = tItem.batchesMap.get(gId);
+
+      if (r.status === 'PENDING') {
+        bItem.pendingAmount += amt;
+        bItem.pendingCount += 1;
+      } else if (r.status === 'VALIDATED') {
+        bItem.validatedAmount += amt;
+        bItem.validatedCount += 1;
+      } else if (r.status === 'PROCESSED') {
+        bItem.processedAmount += amt;
+        bItem.processedCount += 1;
+      } else if (r.status === 'REVERSED') {
+        bItem.reversedAmount += amt;
+        bItem.reversedCount += 1;
+      }
+
+      if (r.status !== 'REVERSED' && r.status !== 'CANCELLED') {
+        bItem.totalEarned += amt;
+        bItem.sessionsCount += 1;
+        bItem.classesSet.add(dateStr);
+
+        // Class date level aggregation
+        if (!bItem.classesMap.has(dateStr)) {
+          bItem.classesMap.set(dateStr, {
+            classDate: r.classDate || r.createdAt,
+            dateKey: dateStr,
+            sessionTime: r.sessionTime || '',
+            calculatedAmount: 0,
+            status: r.status,
+            studentsCount: 0,
+            students: [],
+          });
+        }
+        const cItem = bItem.classesMap.get(dateStr);
+        cItem.calculatedAmount += amt;
+        cItem.studentsCount += 1;
+        if (r.status === 'PENDING') {
+          cItem.status = 'PENDING';
+        }
+
+        const sDoc = studentMap.get(r.studentId?.toString());
+        cItem.students.push({
+          ledgerId: r._id,
+          studentId: r.studentId,
+          studentName: sDoc?.name || 'Enrolled Student',
+          studentPhoto: sDoc?.avatarUrl || '',
+          studentFee: r.studentFee,
+          packageClasses: r.totalPackageClasses,
+          commissionPercent: r.commissionPercent,
+          calculatedAmount: r.calculatedAmount,
+          calculationFormula: r.calculationFormula,
+          attendanceStatus: r.attendanceStatus || 'PRESENT',
+          status: r.status,
+          paymentMethod: r.paymentMethod,
+          paymentReference: r.paymentReference,
+        });
+      }
+    });
+
     // Include registered teachers even if they have 0 ledger entries in this period
     for (const [tId, tDoc] of identityMap.entries()) {
       if (!teacherMap.has(tId)) {
-        teacherMap.set(tId, {
-          teacherId: tId,
-          pendingAmount: 0,
-          pendingCount: 0,
-          validatedAmount: 0,
-          validatedCount: 0,
-          processedAmount: 0,
-          processedCount: 0,
-          reversedAmount: 0,
-          reversedCount: 0,
-          totalEarned: 0,
-          totalSessions: 0,
-          batchIds: new Set(),
-          classIds: new Set(),
-        });
+        teacherMap.set(tId, createTeacherBucket(tId));
       }
     }
 
@@ -329,6 +465,70 @@ class PayoutService {
     for (const [tId, summary] of teacherMap.entries()) {
       if (tId === 'unknown') continue;
       const tDoc = identityMap.get(tId);
+
+      const batchesList = [];
+      for (const [gId, bItem] of summary.batchesMap.entries()) {
+        const gDoc = groupMap.get(gId);
+        const classesArray = Array.from(bItem.classesMap.values()).sort(
+          (a, b) => new Date(b.classDate) - new Date(a.classDate)
+        );
+
+        batchesList.push({
+          groupId: gId,
+          groupTitle: gDoc?.title || gDoc?.name || 'Class Batch',
+          groupCode: gDoc?.code || '',
+          subject: gDoc?.subject || '',
+          scheduleTime: gDoc?.scheduleTime || '',
+          classesCount: bItem.classesSet.size,
+          studentsCount: bItem.sessionsCount,
+          pendingAmount: bItem.pendingAmount,
+          pendingCount: bItem.pendingCount,
+          validatedAmount: bItem.validatedAmount,
+          validatedCount: bItem.validatedCount,
+          approvedRevenue: bItem.validatedAmount,
+          unpaidBalance: bItem.pendingAmount + bItem.validatedAmount,
+          processedAmount: bItem.processedAmount,
+          processedCount: bItem.processedCount,
+          totalRevenue: bItem.totalEarned,
+          classes: classesArray,
+        });
+      }
+
+      // Also include assigned batches with 0 sessions in this period
+      allGroups.forEach((g) => {
+        const gId = g._id.toString();
+        const isAssigned =
+          g.teacherId?.toString() === tId ||
+          g.teachers?.some((t) => t.toString() === tId) ||
+          tDoc?.assignedBatches?.includes(g.title) ||
+          tDoc?.assignedBatches?.includes(gId);
+
+        if (isAssigned && !summary.batchesMap.has(gId)) {
+          batchesList.push({
+            groupId: gId,
+            groupTitle: g.title || g.name || 'Class Batch',
+            groupCode: g.code || '',
+            subject: g.subject || '',
+            scheduleTime: g.scheduleTime || '',
+            classesCount: 0,
+            studentsCount: 0,
+            pendingAmount: 0,
+            pendingCount: 0,
+            validatedAmount: 0,
+            validatedCount: 0,
+            approvedRevenue: 0,
+            unpaidBalance: 0,
+            processedAmount: 0,
+            processedCount: 0,
+            totalRevenue: 0,
+            classes: [],
+          });
+        }
+      });
+
+      // Sort batches: most active first
+      batchesList.sort((a, b) => b.classesCount - a.classesCount || a.groupTitle.localeCompare(b.groupTitle));
+
       results.push({
         teacherId: tId,
         teacher: {
@@ -341,25 +541,40 @@ class PayoutService {
           payoutType: tDoc?.payoutType === 'CLASS_RATE' ? 'CLASS_RATE' : 'COMMISSION',
           commissionPercentage: tDoc?.payoutType === 'CLASS_RATE' ? 0 : (tDoc?.commissionPercentage || 50),
           hourlyOrClassRate: tDoc?.payoutType === 'CLASS_RATE' ? (tDoc?.hourlyOrClassRate || 500) : 0,
+          upiId: tDoc?.upiId || '',
+          bankDetails: {
+            accountNumber: tDoc?.bankAccountNumber || '',
+            ifsc: tDoc?.bankIfsc || '',
+            bankName: tDoc?.bankName || '',
+          },
         },
         pendingAmount: summary.pendingAmount,
         pendingCount: summary.pendingCount,
         validatedAmount: summary.validatedAmount,
         validatedCount: summary.validatedCount,
+        approvedRevenue: summary.validatedAmount,
+        unpaidBalance: summary.pendingAmount + summary.validatedAmount,
         processedAmount: summary.processedAmount,
         processedCount: summary.processedCount,
         reversedAmount: summary.reversedAmount,
         reversedCount: summary.reversedCount,
         totalEarned: summary.totalEarned,
         totalSessions: summary.totalSessions,
-        classesCount: summary.classIds.size,
+        totalClasses: summary.classesSet.size,
+        classesCount: summary.classesSet.size,
         studentsCount: summary.totalSessions,
-        batchesCount: summary.batchIds.size,
+        batchesCount: batchesList.length,
+        batches: batchesList,
       });
     }
 
-    // Sort by pending amount descending, then total earned, then name
-    results.sort((a, b) => b.pendingAmount - a.pendingAmount || b.totalEarned - a.totalEarned || (a.teacher?.name || '').localeCompare(b.teacher?.name || ''));
+    // Sort by unpaid balance descending, then total earned, then name
+    results.sort(
+      (a, b) =>
+        b.unpaidBalance - a.unpaidBalance ||
+        b.totalEarned - a.totalEarned ||
+        (a.teacher?.name || '').localeCompare(b.teacher?.name || '')
+    );
     return results;
   }
 

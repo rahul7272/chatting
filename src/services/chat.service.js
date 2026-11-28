@@ -12,6 +12,39 @@ const logger = require('../utils/logger');
 
 class ChatService {
   /**
+   * Checks whether an authenticated user belongs to a group/batch.
+   * Admin & Manager roles always pass.
+   */
+  isUserMemberOfGroup(group, userId, role = 'STUDENT', userName = '') {
+    const upperRole = (role || 'STUDENT').toUpperCase();
+    if (['ADMIN', 'MANAGER'].includes(upperRole)) return true;
+    if (!group || !userId) return false;
+
+    const uid = userId.toString();
+    if (upperRole === 'TEACHER') {
+      if (group.teacherId && group.teacherId.toString() === uid) return true;
+      if (Array.isArray(group.teacherIds) && group.teacherIds.some((id) => id && id.toString() === uid)) {
+        return true;
+      }
+      if (userName && group.teacherName && group.teacherName.trim().toLowerCase() === userName.trim().toLowerCase()) {
+        return true;
+      }
+      return false;
+    }
+
+    if (Array.isArray(group.studentIds) && group.studentIds.some((id) => id && id.toString() === uid)) {
+      return true;
+    }
+    if (Array.isArray(group.members)) {
+      return group.members.some((m) => {
+        const mId = (typeof m === 'object' ? (m._id || m.id || m.userId) : m)?.toString();
+        return mId === uid;
+      });
+    }
+    return false;
+  }
+
+  /**
    * Resolves unified user details across Student, Teacher, and User collections
    */
   async resolveUserDetails(userId, fallbackName = '', fallbackAvatar = '', fallbackRole = '') {
@@ -66,64 +99,13 @@ class ChatService {
   }
 
   /**
-   * Fetch group message history with rich population, search, pagination, and voter breakdown
+   * Enriches raw Message documents with live avatars, seenBy details, and poll voters.
    */
-  async fetchHistory(groupId, options = {}) {
-    const {
-      page = 1,
-      limit = 100,
-      search = '',
-      type = '',
-      pinned = false,
-      userId = '',
-    } = options;
-
-    const filter = { groupId };
-
-    // Exclude messages soft-deleted or deleted for this specific user
-    filter.isDeleted = { $ne: true };
-    if (userId) {
-      filter.deletedFor = { $nin: [userId.toString()] };
+  async _enrichMessages(rawMessages = []) {
+    if (!Array.isArray(rawMessages) || rawMessages.length === 0) {
+      return [];
     }
 
-    // Filter by type if requested
-    if (type && type !== 'ALL') {
-      if (type.toUpperCase() === 'MEDIA') {
-        filter.type = { $in: ['IMAGE', 'VIDEO', 'VOICE', 'AUDIO', 'DOCUMENT', 'FILE'] };
-      } else {
-        filter.type = type.toUpperCase();
-      }
-    }
-
-    // Filter by pinned state if requested
-    if (pinned === true || pinned === 'true') {
-      filter.isPinned = true;
-    }
-
-    // Search query filter (text, file name, or sender name)
-    if (search && search.trim()) {
-      const q = search.trim();
-      filter.$or = [
-        { text: { $regex: q, $options: 'i' } },
-        { senderName: { $regex: q, $options: 'i' } },
-        { 'attachments.fileName': { $regex: q, $options: 'i' } },
-        { 'metadata.fileName': { $regex: q, $options: 'i' } },
-        { 'pollData.question': { $regex: q, $options: 'i' } },
-      ];
-    }
-
-    const skip = (Number(page) - 1) * Number(limit);
-
-    const [rawMessages, totalMessages] = await Promise.all([
-      Message.find(filter)
-        .populate('senderId', 'name avatarUrl role email')
-        .sort({ createdAt: -1 })
-        .skip(skip)
-        .limit(Number(limit)),
-      Message.countDocuments(filter),
-    ]);
-
-    // Resolve up-to-date sender, voter, and reader avatars and details
     const senderNames = [...new Set(rawMessages.map((m) => m.senderName).filter(Boolean))];
     const relatedIds = new Set();
 
@@ -193,8 +175,8 @@ class ChatService {
       }
     });
 
-    const messages = rawMessages.map((m) => {
-      const obj = m.toObject();
+    return rawMessages.map((m) => {
+      const obj = typeof m.toObject === 'function' ? m.toObject() : { ...m };
       const sId = (obj.senderId?._id || obj.senderId || '').toString();
       const sName = (obj.senderName || obj.senderId?.name || '').trim().toLowerCase();
       const liveAvatar =
@@ -306,28 +288,167 @@ class ChatService {
 
       return obj;
     });
+  }
 
-    const parsedPage = Number(page);
-    const parsedLimit = Number(limit);
+  /**
+   * Fetch group message history or incremental delta sync (?after=<ISO timestamp>)
+   */
+  async fetchHistory(groupId, options = {}) {
+    const {
+      page = 1,
+      limit = 100,
+      search = '',
+      type = '',
+      pinned = false,
+      userId = '',
+      after = '',
+      before = '',
+    } = options;
+
+    const serverTimestamp = new Date().toISOString();
+    const filter = { groupId };
+
+    if (userId) {
+      filter.deletedFor = { $nin: [userId.toString()] };
+    }
+
+    // Filter by type if requested
+    if (type && type !== 'ALL') {
+      if (type.toUpperCase() === 'MEDIA') {
+        filter.type = { $in: ['IMAGE', 'VIDEO', 'VOICE', 'AUDIO', 'DOCUMENT', 'FILE'] };
+      } else {
+        filter.type = type.toUpperCase();
+      }
+    }
+
+    // Filter by pinned state if requested
+    if (pinned === true || pinned === 'true') {
+      filter.isPinned = true;
+    }
+
+    // Search query filter (text, file name, or sender name)
+    if (search && search.trim()) {
+      const q = search.trim();
+      filter.$or = [
+        { text: { $regex: q, $options: 'i' } },
+        { senderName: { $regex: q, $options: 'i' } },
+        { 'attachments.fileName': { $regex: q, $options: 'i' } },
+        { 'metadata.fileName': { $regex: q, $options: 'i' } },
+        { 'pollData.question': { $regex: q, $options: 'i' } },
+      ];
+    }
+
+    const parsedLimit = Math.min(Math.max(Number(limit) || 100, 1), 300);
+
+    // Incremental Delta Sync Mode (?after=<ISO date>)
+    if (after && String(after).trim()) {
+      const afterDate = new Date(String(after).trim());
+      if (isNaN(afterDate.getTime())) {
+        throw new Error('Invalid "after" cursor timestamp format.');
+      }
+
+      const deltaCond = {
+        $or: [
+          { updatedAt: { $gt: afterDate } },
+          { createdAt: { $gt: afterDate } },
+        ],
+      };
+
+      const deltaFilter = filter.$or
+        ? { ...filter, $and: [{ $or: filter.$or }, deltaCond] }
+        : { ...filter, ...deltaCond };
+      if (deltaFilter.$and) delete deltaFilter.$or;
+
+      const [rawDelta, totalDelta] = await Promise.all([
+        Message.find(deltaFilter)
+          .populate('senderId', 'name avatarUrl role email')
+          .sort({ updatedAt: 1, createdAt: 1 })
+          .limit(parsedLimit),
+        Message.countDocuments(deltaFilter),
+      ]);
+
+      const activeDocs = [];
+      const deletedIds = [];
+      for (const m of rawDelta) {
+        if (m.isDeleted) {
+          deletedIds.push(m._id.toString());
+        } else {
+          activeDocs.push(m);
+        }
+      }
+
+      const messages = await this._enrichMessages(activeDocs);
+
+      return {
+        messages,
+        deletedIds,
+        delta: true,
+        serverTimestamp,
+        pagination: {
+          page: 1,
+          limit: parsedLimit,
+          totalMessages: totalDelta,
+          totalPages: 1,
+          hasMore: totalDelta > rawDelta.length,
+        },
+      };
+    }
+
+    // Standard / Scroll-back history mode
+    filter.isDeleted = { $ne: true };
+    if (before && String(before).trim()) {
+      const beforeDate = new Date(String(before).trim());
+      if (!isNaN(beforeDate.getTime())) {
+        filter.createdAt = { $lt: beforeDate };
+      }
+    }
+
+    const parsedPage = Math.max(Number(page) || 1, 1);
+    const skip = before ? 0 : (parsedPage - 1) * parsedLimit;
+
+    const [rawMessages, totalMessages] = await Promise.all([
+      Message.find(filter)
+        .populate('senderId', 'name avatarUrl role email')
+        .sort({ createdAt: -1 })
+        .skip(skip)
+        .limit(parsedLimit),
+      Message.countDocuments(filter),
+    ]);
+
+    const messages = await this._enrichMessages(rawMessages);
     const totalPages = Math.ceil(totalMessages / parsedLimit) || 1;
 
     return {
       messages: messages.reverse(),
+      deletedIds: [],
+      delta: false,
+      serverTimestamp,
       pagination: {
         page: parsedPage,
         limit: parsedLimit,
         totalMessages,
         totalPages,
-        hasMore: parsedPage < totalPages,
+        hasMore: before ? rawMessages.length === parsedLimit && totalMessages > rawMessages.length : parsedPage < totalPages,
       },
     };
   }
 
   /**
-   * Send a new message to a group
+   * Send a new message to a group (backward-compatible wrapper returning Message doc)
    */
   async createMessage(groupId, messageData, senderContext = {}) {
+    const result = await this.createMessageWithStatus(groupId, messageData, senderContext);
+    return result.message;
+  }
+
+  /**
+   * Idempotently create a new message and report whether an existing clientTempId matched.
+   */
+  async createMessageWithStatus(groupId, messageData, senderContext = {}) {
     const { text = '', attachments = [], pollData, metadata = {}, replyTo, isForwarded = false } = messageData;
+    const rawTempId = messageData.clientTempId || senderContext.clientTempId || messageData.tempId || null;
+    const clientTempId = rawTempId && String(rawTempId).trim() ? String(rawTempId).trim() : null;
+
     let type = (messageData.type || 'TEXT').toString().toUpperCase();
     if (type === 'VOICE' || type === 'AUDIO') type = 'VOICE';
     if (type === 'DOC' || type === 'PDF') type = 'DOCUMENT';
@@ -341,9 +462,9 @@ class ChatService {
     // Resolve sender entity from database first to verify true identity and role
     let resolvedUser = null;
     if (senderId && mongoose.Types.ObjectId.isValid(senderId)) {
-      resolvedUser = await Student.findById(senderId).select('name avatar avatarUrl role').lean().catch(() => null)
-        || await Teacher.findById(senderId).select('name avatar avatarUrl role').lean().catch(() => null)
-        || await User.findById(senderId).select('name avatar avatarUrl role').lean().catch(() => null);
+      resolvedUser = await Student.findById(senderId).select('name avatar avatarUrl role status isActive').lean().catch(() => null)
+        || await Teacher.findById(senderId).select('name avatar avatarUrl role status isActive').lean().catch(() => null)
+        || await User.findById(senderId).select('name avatar avatarUrl role isActive').lean().catch(() => null);
     }
 
     if (resolvedUser?.role) {
@@ -358,6 +479,11 @@ class ChatService {
     // Permission checks: When administrator disables chat, only system ADMIN or MANAGER can post.
     // Teachers and Students in the mobile app are strictly restricted.
     const isSuperAdmin = ['ADMIN', 'MANAGER'].includes(senderRole);
+    if (!isSuperAdmin && !senderContext.skipMembershipCheck) {
+      if (!this.isUserMemberOfGroup(group, senderId, senderRole, senderName || resolvedUser?.name)) {
+        throw new Error('You are no longer a member of this batch.');
+      }
+    }
     if (group.chatSettings && group.chatSettings.chatEnabled === false && !isSuperAdmin) {
       throw new Error('Messaging is currently disabled by administrator for this batch.');
     }
@@ -369,14 +495,34 @@ class ChatService {
     if (!senderId || !mongoose.Types.ObjectId.isValid(senderId)) {
       if (resolvedUser?._id) {
         senderId = resolvedUser._id;
+      } else if (isSuperAdmin && senderContext?.allowAdminFallback) {
+        const Admin = require('../models/Admin');
+        const adminDoc = (await Admin.findOne().select('_id name avatarUrl').lean().catch(() => null))
+          || (await User.findOne({ role: 'ADMIN' }).select('_id name avatarUrl').lean().catch(() => null));
+        if (!adminDoc?._id) {
+          throw new Error('No administrator account available to send message.');
+        }
+        senderId = adminDoc._id;
+        if (!senderName) senderName = adminDoc.name || 'Admin';
       } else {
-        const fallbackUser = await User.findOne({ role: 'ADMIN' }).select('_id name avatarUrl').lean().catch(() => null);
-        senderId = fallbackUser?._id || new mongoose.Types.ObjectId();
+        throw new Error('Valid authenticated sender identity is required.');
       }
     }
 
     senderName = senderName || resolvedUser?.name || 'Sender';
     senderAvatar = senderAvatar || resolvedUser?.avatarUrl || '';
+
+    // Persistent DB Idempotency Check: if client retries with same clientTempId, return original message cleanly
+    if (clientTempId) {
+      const existing = await Message.findOne({
+        groupId,
+        senderId,
+        clientTempId,
+      }).populate('senderId', 'name avatarUrl role email');
+      if (existing) {
+        return { message: existing, deduplicated: true };
+      }
+    }
 
     // Sanitize Poll Data
     let cleanPollData = null;
@@ -497,23 +643,43 @@ class ChatService {
       ...new Set(cleanMentions.map((m) => m.name).filter(Boolean)),
     ];
 
-    const message = await Message.create({
-      groupId,
-      senderId,
-      senderName,
-      senderAvatar,
-      text,
-      type,
-      attachments: cleanAttachments,
-      metadata,
-      pollData: cleanPollData,
-      replyTo: replyTo || null,
-      isForwarded: Boolean(isForwarded),
-      mentions: cleanMentions,
-      mentionedNames,
-      readBy: senderId ? [senderId] : [],
-      seenBy: [senderSeenObj],
-    });
+    let message;
+    try {
+      message = await Message.create({
+        groupId,
+        senderId,
+        senderName,
+        senderAvatar,
+        text,
+        type,
+        attachments: cleanAttachments,
+        metadata: {
+          ...metadata,
+          ...(clientTempId ? { clientTempId } : {}),
+        },
+        pollData: cleanPollData,
+        replyTo: replyTo || null,
+        isForwarded: Boolean(isForwarded),
+        mentions: cleanMentions,
+        mentionedNames,
+        readBy: senderId ? [senderId] : [],
+        seenBy: [senderSeenObj],
+        clientTempId,
+      });
+    } catch (createErr) {
+      // Handle concurrent duplicate race cleanly via compound partial unique index
+      if (clientTempId && createErr && createErr.code === 11000) {
+        const raceWinner = await Message.findOne({
+          groupId,
+          senderId,
+          clientTempId,
+        }).populate('senderId', 'name avatarUrl role email');
+        if (raceWinner) {
+          return { message: raceWinner, deduplicated: true };
+        }
+      }
+      throw createErr;
+    }
 
     const populated = await Message.findById(message._id).populate('senderId', 'name avatarUrl role email');
 
@@ -533,7 +699,7 @@ class ChatService {
       logger.warn('[FCM Chat Notification Warning]:', fcmErr.message);
     });
 
-    return populated;
+    return { message: populated, deduplicated: false };
   }
 
   /**
@@ -1046,7 +1212,10 @@ class ChatService {
       throw new Error('Message not found.');
     }
 
-    const userId = (userData.userId || 'dev_user').toString();
+    const userId = (userData.userId || '').toString().trim();
+    if (!userId) {
+      throw new Error('Authenticated user ID is required to toggle reaction.');
+    }
     const userName = userData.name || userData.userName || 'Member';
 
     if (!Array.isArray(message.reactions)) {

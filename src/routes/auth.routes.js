@@ -8,6 +8,7 @@ router.post('/request-otp', authLimiter, authController.requestOtp);
 router.post('/verify-otp', authLimiter, authController.verifyOtp);
 router.post('/google', authLimiter, authController.googleAuth);
 router.post('/refresh', authController.refreshToken);
+router.post('/logout', authenticate, authController.logout);
 router.get('/me', authenticate, authController.getMe);
 
 module.exports = router;

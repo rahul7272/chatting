@@ -27,11 +27,15 @@ const registerChatHandlers = (io, socket) => {
   socket.on(socketEvents.SEND_MESSAGE, async (data) => {
     try {
       if (data && data.groupId) {
+        if (!socket.userId) {
+          socket.emit('error', { message: 'Authentication required to send messages.' });
+          return;
+        }
         const senderContext = {
-          userId: socket.userId || data.senderId,
+          userId: socket.userId,
           name: socket.userName || data.senderName,
           avatarUrl: data.avatarUrl || data.senderAvatar,
-          role: socket.userRole || data.role || 'STUDENT',
+          role: socket.userRole || 'STUDENT',
         };
         await chatService.createMessage(data.groupId, data, senderContext);
       }
@@ -89,7 +93,7 @@ const registerChatHandlers = (io, socket) => {
   // Reaction toggle via Socket.IO
   socket.on(socketEvents.MESSAGE_REACTION, async ({ messageId, emoji }) => {
     try {
-      if (messageId && emoji) {
+      if (messageId && emoji && socket.userId) {
         await chatService.toggleReaction(messageId, emoji, {
           userId: socket.userId,
           name: socket.userName || 'Member',
@@ -103,11 +107,11 @@ const registerChatHandlers = (io, socket) => {
   // Message pin toggle via Socket.IO
   socket.on(socketEvents.MESSAGE_PINNED, async ({ messageId }) => {
     try {
-      if (messageId) {
+      if (messageId && socket.userId) {
         await chatService.togglePin(messageId, {
           userId: socket.userId,
-          name: socket.userName || 'Admin',
-          role: socket.userRole || 'ADMIN',
+          name: socket.userName || 'Member',
+          role: socket.userRole || 'STUDENT',
         });
       }
     } catch (e) {
@@ -118,7 +122,7 @@ const registerChatHandlers = (io, socket) => {
   // Poll voting via Socket.IO
   socket.on('poll_vote', async ({ messageId, optionIndex }) => {
     try {
-      if (messageId && optionIndex !== undefined) {
+      if (messageId && optionIndex !== undefined && socket.userId) {
         await chatService.votePoll(messageId, optionIndex, {
           userId: socket.userId,
           name: socket.userName || 'Member',

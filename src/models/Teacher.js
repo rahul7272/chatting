@@ -21,10 +21,18 @@ const TeacherSchema = new mongoose.Schema(
       index: true,
       trim: true,
     },
+    normalizedPhone: {
+      type: String,
+      index: true,
+      sparse: true,
+      trim: true,
+    },
     // Alternative Mobile Number
     alternativePhoneNumber: {
       type: String,
       default: null,
+      index: true,
+      sparse: true,
       trim: true,
     },
     // Email Address
@@ -39,6 +47,8 @@ const TeacherSchema = new mongoose.Schema(
     alternativeEmail: {
       type: String,
       default: '',
+      index: true,
+      sparse: true,
       lowercase: true,
       trim: true,
     },
@@ -132,8 +142,14 @@ const TeacherSchema = new mongoose.Schema(
   }
 );
 
-// Pre-save hook to keep isActive in sync with status
+// Pre-save hook to keep normalizedPhone and isActive in sync with status
 TeacherSchema.pre('save', function (next) {
+  if (this.phoneNumber) {
+    const digits = String(this.phoneNumber).replace(/\D/g, '');
+    if (digits) {
+      this.normalizedPhone = digits.length >= 10 ? digits.slice(-10) : digits;
+    }
+  }
   if (this.status) {
     this.isActive = this.status === 'Active';
   }

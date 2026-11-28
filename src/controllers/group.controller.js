@@ -131,7 +131,10 @@ const listGroups = async (req, res, next) => {
     ]);
 
     const groupIds = groups.map((g) => g._id);
-    const currentUserId = req.query.userId || req.user?.userId;
+    const currentUserId =
+      req.user?.isDevAdmin || req.user?.isApiAdmin
+        ? req.query.userId || req.user?.userId
+        : req.user?.userId || req.query.userId;
 
     let unreadMap = {};
     let lastMessageMap = {};
@@ -142,9 +145,16 @@ const listGroups = async (req, res, next) => {
           mongoose.Types.ObjectId.isValid(id) ? new mongoose.Types.ObjectId(id.toString()) : id
         );
         const groupIdsAll = [...groupIds, ...groupObjIds];
+        const currentUserIdStr = currentUserId ? currentUserId.toString() : null;
+
+        const latestMsgMatch = {
+          groupId: { $in: groupIdsAll },
+          isDeleted: { $ne: true },
+          ...(currentUserIdStr ? { deletedFor: { $nin: [currentUserIdStr] } } : {}),
+        };
 
         const latestMsgs = await Message.aggregate([
-          { $match: { groupId: { $in: groupIdsAll } } },
+          { $match: latestMsgMatch },
           { $sort: { createdAt: -1 } },
           {
             $group: {
@@ -157,16 +167,19 @@ const listGroups = async (req, res, next) => {
         latestMsgs.forEach((lm) => {
           if (lm.lastMessage) {
             lastMessageMap[lm._id.toString()] = {
+              _id: lm.lastMessage._id,
+              senderId: lm.lastMessage.senderId || null,
               text: lm.lastMessage.text || '',
               type: lm.lastMessage.type || 'TEXT',
               createdAt: lm.lastMessage.createdAt,
               senderName: lm.lastMessage.senderName || '',
+              isPinned: Boolean(lm.lastMessage.isPinned),
+              clientTempId: lm.lastMessage.clientTempId || null,
             };
           }
         });
 
-        if (currentUserId) {
-          const currentUserIdStr = currentUserId.toString();
+        if (currentUserIdStr) {
           const userObjIds = [currentUserIdStr];
           if (mongoose.Types.ObjectId.isValid(currentUserIdStr)) {
             userObjIds.push(new mongoose.Types.ObjectId(currentUserIdStr));
@@ -176,6 +189,8 @@ const listGroups = async (req, res, next) => {
             {
               $match: {
                 groupId: { $in: groupIdsAll },
+                isDeleted: { $ne: true },
+                deletedFor: { $nin: [currentUserIdStr] },
                 senderId: { $nin: userObjIds },
                 readBy: { $nin: userObjIds },
                 'seenBy.userId': { $nin: [currentUserIdStr] },
@@ -213,6 +228,7 @@ const listGroups = async (req, res, next) => {
       limit: parseInt(limit),
       count: groupsWithMeta.length,
       isEmpty: groupsWithMeta.length === 0,
+      syncedAt: new Date().toISOString(),
     });
   } catch (err) {
     next(err);

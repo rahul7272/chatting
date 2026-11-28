@@ -2,10 +2,11 @@ const mongoose = require('mongoose');
 const Student = require('../models/Student');
 const Teacher = require('../models/Teacher');
 const Admin = require('../models/Admin');
-const { findAccountById } = require('../utils/userLocator');
+const { findAccountById, normalizeCanonicalPhone, isAccountActive } = require('../utils/userLocator');
 const { successResponse, errorResponse } = require('../utils/response');
 const statusCodes = require('../constants/statusCodes');
 const { ROLES } = require('../constants/roles');
+const env = require('../config/env');
 
 // List users from their respective collections (students, teachers, admins)
 const listUsers = async (req, res, next) => {
@@ -297,6 +298,7 @@ const updateUser = async (req, res, next) => {
         delete updateData.phoneNumber;
       } else {
         updateData.phoneNumber = updateData.phoneNumber.trim();
+        updateData.normalizedPhone = normalizeCanonicalPhone(updateData.phoneNumber);
       }
     }
 
@@ -377,13 +379,20 @@ const deleteUser = async (req, res, next) => {
 const getMyProfile = async (req, res, next) => {
   try {
     const userId = req.user?.userId;
+    if (!userId) {
+      return errorResponse(res, 'Authentication required.', statusCodes.UNAUTHORIZED);
+    }
+
     if (userId === 'dev_admin_id' || String(userId).includes('dev_admin')) {
+      if (env.isProduction || (!req.user?.isDevAdmin && !req.user?.isApiAdmin)) {
+        return errorResponse(res, 'Authentication required.', statusCodes.UNAUTHORIZED);
+      }
       const admin = await Admin.findOne();
       return successResponse(res, {
         user: admin || {
           _id: 'dev_admin_id',
           id: 'dev_admin_id',
-          name: 'Development Admin',
+          name: 'Academy Admin',
           email: 'admin@academy.com',
           role: 'ADMIN',
         },
@@ -391,13 +400,20 @@ const getMyProfile = async (req, res, next) => {
       });
     }
 
-    const accountInfo = await findAccountById(userId);
-    if (accountInfo) {
-      return successResponse(res, { user: accountInfo.account, role: accountInfo.type });
+    const accountInfo = await findAccountById(userId, { includeDevAdmin: false });
+    if (!accountInfo || !accountInfo.account) {
+      return errorResponse(res, 'Authenticated account not found.', statusCodes.NOT_FOUND);
     }
-    const User = require('../models/User');
-    const user = (mongoose.Types.ObjectId.isValid(userId) ? await User.findById(userId) : null) || await User.findOne();
-    return successResponse(res, { user: user || req.user, role: user?.role || req.user.role });
+
+    const activeCheck = isAccountActive(accountInfo.account);
+    if (!activeCheck.active) {
+      return errorResponse(res, activeCheck.reason, statusCodes.FORBIDDEN);
+    }
+
+    return successResponse(res, {
+      user: accountInfo.account,
+      role: accountInfo.account.role || accountInfo.type,
+    });
   } catch (err) {
     next(err);
   }
@@ -406,7 +422,11 @@ const getMyProfile = async (req, res, next) => {
 // Update profile (Name, Avatar, Phone, etc.) of authenticated user
 const updateProfile = async (req, res, next) => {
   try {
-    const userId = req.user.userId;
+    const userId = req.user?.userId;
+    if (!userId) {
+      return errorResponse(res, 'Authentication required.', statusCodes.UNAUTHORIZED);
+    }
+
     const {
       name,
       avatarUrl,
@@ -429,101 +449,87 @@ const updateProfile = async (req, res, next) => {
 
     const resolvedAvatar = avatarUrl !== undefined ? avatarUrl : (avatar !== undefined ? avatar : profilePic);
 
-    const accountInfo = await findAccountById(userId);
-    if (accountInfo) {
-      const { account } = accountInfo;
-      const isStudent = accountInfo.type === 'Student' || (req.user.role || '').toUpperCase() === ROLES.STUDENT;
-
-      if (name) account.name = name.trim();
-      if (resolvedAvatar !== undefined) {
-        account.avatarUrl = resolvedAvatar;
-        account.avatar = resolvedAvatar;
-      }
-      // Issue 43: Students cannot update registered Mobile Number or Email ID directly (Admin/Backend only)
-      if (!isStudent) {
-        if (phoneNumber !== undefined) {
-          account.phoneNumber = phoneNumber ? phoneNumber.trim() : undefined;
-        }
-        if (email && email.trim()) {
-          account.email = email.toLowerCase().trim();
-        }
-      }
-      if (alternativePhoneNumber !== undefined) {
-        account.alternativePhoneNumber = alternativePhoneNumber ? alternativePhoneNumber.trim() : null;
-      }
-      if (alternativeEmail !== undefined) {
-        account.alternativeEmail = alternativeEmail ? alternativeEmail.toLowerCase().trim() : '';
-      }
-      if (dob !== undefined) {
-        account.dob = dob ? dob.trim() : null;
-        if (dob && (age === undefined || age === null || age === '')) {
-          const birthDate = new Date(dob);
-          if (!isNaN(birthDate.getTime())) {
-            const today = new Date();
-            let a = today.getFullYear() - birthDate.getFullYear();
-            const m = today.getMonth() - birthDate.getMonth();
-            if (m < 0 || (m === 0 && today.getDate() < birthDate.getDate())) a--;
-            if (a >= 0 && a < 120) account.age = a;
-          }
-        }
-      }
-      if (age !== undefined && age !== null && age !== '') {
-        account.age = Number(age);
-      }
-      if (city !== undefined) account.city = city.trim();
-      if (state !== undefined) account.state = state.trim();
-      if (guardianName !== undefined) account.guardianName = guardianName.trim();
-      if (address !== undefined) account.address = address.trim();
-      if (notes !== undefined) account.notes = notes.trim();
-      if (req.body.bio !== undefined) {
-        account.bio = req.body.bio.trim();
-        account.notes = req.body.bio.trim();
-      }
-      if (req.body.qualification !== undefined) account.qualification = req.body.qualification.trim();
-      if (req.body.experienceYears !== undefined && req.body.experienceYears !== '') {
-        account.experienceYears = Number(req.body.experienceYears);
-      }
-      if (studentLevel) account.studentLevel = studentLevel;
-      if (instruments) {
-        account.instruments = Array.isArray(instruments)
-          ? instruments
-          : instruments.split(',').map((s) => s.trim()).filter(Boolean);
-      }
-
-      await account.save();
-
-      const User = require('../models/User');
-      await User.findByIdAndUpdate(account._id, {
-        ...(name ? { name: name.trim() } : {}),
-        ...(resolvedAvatar !== undefined ? { avatarUrl: resolvedAvatar } : {}),
-      }).catch(() => {});
-
-      return successResponse(res, { user: account }, 'Profile updated successfully.');
+    const accountInfo = await findAccountById(userId, { includeDevAdmin: !env.isProduction });
+    if (!accountInfo || !accountInfo.account || typeof accountInfo.account.save !== 'function') {
+      return errorResponse(res, 'Authenticated account not found.', statusCodes.NOT_FOUND);
     }
+
+    const activeCheck = isAccountActive(accountInfo.account);
+    if (!activeCheck.active) {
+      return errorResponse(res, activeCheck.reason, statusCodes.FORBIDDEN);
+    }
+
+    const { account } = accountInfo;
+    const isStudent = accountInfo.type === 'STUDENT' || (req.user.role || '').toUpperCase() === ROLES.STUDENT;
+
+    if (name && String(name).trim()) account.name = String(name).trim();
+    if (resolvedAvatar !== undefined) {
+      account.avatarUrl = resolvedAvatar;
+      account.avatar = resolvedAvatar;
+    }
+    // Issue 43: Students cannot update registered Mobile Number or Email ID directly (Admin/Backend only)
+    if (!isStudent) {
+      if (phoneNumber !== undefined) {
+        account.phoneNumber = phoneNumber ? phoneNumber.trim() : undefined;
+        account.normalizedPhone = phoneNumber ? normalizeCanonicalPhone(phoneNumber) : undefined;
+      }
+      if (email && email.trim()) {
+        account.email = email.toLowerCase().trim();
+      }
+    }
+    if (alternativePhoneNumber !== undefined) {
+      account.alternativePhoneNumber = alternativePhoneNumber ? alternativePhoneNumber.trim() : null;
+    }
+    if (alternativeEmail !== undefined) {
+      account.alternativeEmail = alternativeEmail ? alternativeEmail.toLowerCase().trim() : '';
+    }
+    if (dob !== undefined) {
+      account.dob = dob ? dob.trim() : null;
+      if (dob && (age === undefined || age === null || age === '')) {
+        const birthDate = new Date(dob);
+        if (!isNaN(birthDate.getTime())) {
+          const today = new Date();
+          let a = today.getFullYear() - birthDate.getFullYear();
+          const m = today.getMonth() - birthDate.getMonth();
+          if (m < 0 || (m === 0 && today.getDate() < birthDate.getDate())) a--;
+          if (a >= 0 && a < 120) account.age = a;
+        }
+      }
+    }
+    if (age !== undefined && age !== null && age !== '') {
+      account.age = Number(age);
+    }
+    if (city !== undefined) account.city = city.trim();
+    if (state !== undefined) account.state = state.trim();
+    if (guardianName !== undefined) account.guardianName = guardianName.trim();
+    if (address !== undefined) account.address = address.trim();
+    if (notes !== undefined) account.notes = notes.trim();
+    if (req.body.bio !== undefined) {
+      account.bio = req.body.bio.trim();
+      account.notes = req.body.bio.trim();
+    }
+    if (req.body.qualification !== undefined) {
+      account.qualification = req.body.qualification ? String(req.body.qualification).trim() : '';
+    }
+    if (req.body.experienceYears !== undefined && req.body.experienceYears !== '') {
+      account.experienceYears = Number(req.body.experienceYears);
+    }
+    if (studentLevel) account.studentLevel = studentLevel;
+    if (instruments) {
+      account.instruments = Array.isArray(instruments)
+        ? instruments
+        : instruments.split(',').map((s) => s.trim()).filter(Boolean);
+    }
+
+    await account.save();
 
     const User = require('../models/User');
-    let u = await User.findById(userId);
-    if (!u) {
-      u = await User.findOne({ email: req.user.email });
-      if (!u) {
-        u = await User.create({
-          name: name || req.user.name || 'Student',
-          role: req.user.role || 'STUDENT',
-          email: req.user.email || 'student@academy.com',
-          avatarUrl: resolvedAvatar || '',
-        });
-      }
-    }
+    await User.findByIdAndUpdate(account._id, {
+      ...(name ? { name: String(name).trim() } : {}),
+      ...(resolvedAvatar !== undefined ? { avatarUrl: resolvedAvatar } : {}),
+    }).catch(() => {});
 
-    const isStudentFallback = (req.user.role || '').toUpperCase() === ROLES.STUDENT;
-    if (name) u.name = name.trim();
-    if (resolvedAvatar !== undefined) u.avatarUrl = resolvedAvatar;
-    if (!isStudentFallback && phoneNumber !== undefined) u.phoneNumber = phoneNumber ? phoneNumber.trim() : undefined;
-    if (city !== undefined) u.city = city.trim();
-    if (state !== undefined) u.state = state.trim();
-    await u.save();
-
-    return successResponse(res, { user: u }, 'Profile updated successfully.');
+    return successResponse(res, { user: account }, 'Profile updated successfully.');
   } catch (err) {
     next(err);
   }

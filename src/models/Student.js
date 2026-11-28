@@ -16,10 +16,18 @@ const StudentSchema = new mongoose.Schema(
       index: true,
       trim: true,
     },
+    normalizedPhone: {
+      type: String,
+      index: true,
+      sparse: true,
+      trim: true,
+    },
     // Alternative Mobile Number
     alternativePhoneNumber: {
       type: String,
       default: null,
+      index: true,
+      sparse: true,
       trim: true,
     },
     // Email Address
@@ -34,6 +42,8 @@ const StudentSchema = new mongoose.Schema(
     alternativeEmail: {
       type: String,
       default: '',
+      index: true,
+      sparse: true,
       lowercase: true,
       trim: true,
     },
@@ -176,5 +186,18 @@ const StudentSchema = new mongoose.Schema(
     collection: 'students', // Saved in dedicated 'students' collection in MongoDB
   }
 );
+
+StudentSchema.pre('save', function (next) {
+  if (this.phoneNumber) {
+    const digits = String(this.phoneNumber).replace(/\D/g, '');
+    if (digits) {
+      this.normalizedPhone = digits.length >= 10 ? digits.slice(-10) : digits;
+    }
+  }
+  if (this.status) {
+    this.isActive = this.status !== 'Left';
+  }
+  next();
+});
 
 module.exports = mongoose.model('Student', StudentSchema);

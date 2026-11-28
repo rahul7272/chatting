@@ -182,9 +182,43 @@ const getAllTransactions = async (req, res, next) => {
   }
 };
 
+const requestRenewal = async (req, res, next) => {
+  try {
+    const studentId = req.user.userId;
+    const student = await findStudent(studentId);
+    if (!student) {
+      return errorResponse(res, 'Student account not found.', statusCodes.NOT_FOUND);
+    }
+    const currentBalance = student.enrolledCreditBalance ?? 0;
+    const { packageName = '10-Class Musical Pack', requestedCredits = 10, note = '' } = req.body;
+
+    const task = await RenewalTask.create({
+      studentId: student._id,
+      currentBalance,
+      status: 'PENDING',
+      notes: [
+        {
+          authorId: student._id,
+          note: note ? `${packageName}: ${note}` : `Student submitted renewal request for ${packageName} (${requestedCredits} Credits).`,
+        },
+      ],
+    });
+
+    return successResponse(
+      res,
+      { task },
+      'Credit renewal request submitted successfully. Academy counselors will contact you shortly.',
+      statusCodes.CREATED
+    );
+  } catch (err) {
+    next(err);
+  }
+};
+
 module.exports = {
   getStudentCredits,
   adjustCredits,
   getAllTransactions,
+  requestRenewal,
 };
 

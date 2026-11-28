@@ -2,67 +2,143 @@ const { successResponse, errorResponse } = require('../utils/response');
 const statusCodes = require('../constants/statusCodes');
 const jwtHelper = require('../utils/jwtHelper');
 const Student = require('../models/Student');
-const Teacher = require('../models/Teacher');
-const Admin = require('../models/Admin');
-const { findAccountById, findAccountByEmail, findAccountByPhone } = require('../utils/userLocator');
-const { ROLES } = require('../constants/roles');
+const env = require('../config/env');
+const { verifyFirebaseIdToken } = require('../config/firebase');
+const otpService = require('../services/otp.service');
+const authService = require('../services/auth.service');
+const fcmService = require('../services/fcm.service');
+const {
+  findAccountById,
+  findAccountByEmail,
+  findAccountByPhone,
+  normalizeCanonicalPhone,
+  isAccountActive,
+} = require('../utils/userLocator');
+
+const ALLOWED_LOGIN_ROLES = new Set(['STUDENT', 'TEACHER']);
+
+const parseLoginRole = (role) => {
+  const normalized = (role || 'STUDENT').toString().trim().toUpperCase();
+  return ALLOWED_LOGIN_ROLES.has(normalized) ? normalized : null;
+};
 
 // Request OTP
 const requestOtp = async (req, res, next) => {
   try {
-    const { phoneNumber, role } = req.body;
-    if (!phoneNumber) {
+    const { phoneNumber, role, delivery } = req.body;
+    if (!phoneNumber || !String(phoneNumber).trim()) {
       return errorResponse(res, 'Phone number is required.', statusCodes.BAD_REQUEST);
     }
 
-    const cleanPhone = phoneNumber.trim();
-    const isTeacher = role && role.toUpperCase() === 'TEACHER';
+    const targetRole = parseLoginRole(role);
+    if (!targetRole) {
+      return errorResponse(res, 'Invalid login role. Must be STUDENT or TEACHER.', statusCodes.BAD_REQUEST);
+    }
 
-    if (isTeacher) {
-      const teacherInfo = await findAccountByPhone(cleanPhone, 'TEACHER');
-      if (!teacherInfo || !teacherInfo.account) {
+    const cleanPhone = String(phoneNumber).trim();
+    const canonicalPhone = normalizeCanonicalPhone(cleanPhone);
+    if (!canonicalPhone || canonicalPhone.length < 10) {
+      return errorResponse(res, 'Please enter a valid 10-digit mobile number.', statusCodes.BAD_REQUEST);
+    }
+
+    const existingInfo = await findAccountByPhone(cleanPhone, targetRole);
+
+    if (targetRole === 'TEACHER') {
+      if (!existingInfo || !existingInfo.account) {
         return errorResponse(
           res,
           'Access restricted: No teacher profile found for this phone number. Please contact your academy administrator to register your teacher account first.',
           statusCodes.NOT_FOUND
         );
       }
-      if (teacherInfo.account.status === 'Left' || teacherInfo.account.status === 'Inactive') {
+      const activeCheck = isAccountActive(existingInfo.account);
+      if (!activeCheck.active) {
+        return errorResponse(res, activeCheck.reason, statusCodes.FORBIDDEN);
+      }
+    } else {
+      if (existingInfo && existingInfo.account) {
+        const activeCheck = isAccountActive(existingInfo.account);
+        if (!activeCheck.active) {
+          return errorResponse(res, activeCheck.reason, statusCodes.FORBIDDEN);
+        }
+      } else if (!env.auth.allowStudentSelfSignup) {
         return errorResponse(
           res,
-          'Your teacher account is currently inactive. Please contact the academy administrator.',
+          'No student profile found for this mobile number. Please contact your academy administrator to enroll first.',
           statusCodes.FORBIDDEN
         );
       }
     }
 
-    // Default test verification code is 123456
-    return successResponse(res, { phoneNumber, sent: true }, 'OTP dispatched successfully. (Dev default: 123456)');
+    // If client will complete Firebase Phone Auth SDK verification directly, return pre-check metadata cleanly
+    if (delivery === 'firebase') {
+      return successResponse(
+        res,
+        {
+          phoneNumber: cleanPhone,
+          normalizedPhone: canonicalPhone,
+          sent: true,
+          delivery: 'firebase',
+          accountExists: Boolean(existingInfo),
+          requiresProfileCompletion: !existingInfo,
+        },
+        'Phone verification authorized. Complete SMS verification via Firebase.'
+      );
+    }
+
+    const dispatch = await otpService.createAndDispatchOtp({
+      phoneNumber: cleanPhone,
+      role: targetRole,
+    });
+
+    return successResponse(
+      res,
+      {
+        phoneNumber: cleanPhone,
+        normalizedPhone: dispatch.normalizedPhone,
+        sent: true,
+        expiresInSeconds: dispatch.expiresInSeconds,
+        resendCooldownSeconds: dispatch.resendCooldownSeconds,
+        accountExists: Boolean(existingInfo),
+      },
+      'OTP dispatched successfully.'
+    );
   } catch (err) {
+    if (err.statusCode) {
+      return errorResponse(res, err.message, err.statusCode);
+    }
     next(err);
   }
 };
 
-// Verify OTP
+// Verify OTP (supports Firebase Phone Auth idToken or hashed OtpSession code)
 const verifyOtp = async (req, res, next) => {
   try {
-    const { phoneNumber, otp, name, role } = req.body;
-    if (!phoneNumber || !otp) {
-      return errorResponse(res, 'Phone number and OTP are required.', statusCodes.BAD_REQUEST);
+    const { phoneNumber, otp, firebaseIdToken, name, role } = req.body;
+    if (!phoneNumber || (!otp && !firebaseIdToken)) {
+      return errorResponse(res, 'Phone number and verification code/token are required.', statusCodes.BAD_REQUEST);
     }
 
-    if (otp !== '123456' && process.env.NODE_ENV !== 'production') {
-      return errorResponse(res, 'Invalid OTP code.', statusCodes.UNAUTHORIZED);
+    const targetRole = parseLoginRole(role);
+    if (!targetRole) {
+      return errorResponse(res, 'Invalid login role. Must be STUDENT or TEACHER.', statusCodes.BAD_REQUEST);
     }
 
-    const cleanPhone = phoneNumber.trim();
-    const isTeacher = role && role.toUpperCase() === 'TEACHER';
-    let accountInfo;
+    const cleanPhone = String(phoneNumber).trim();
+
+    await otpService.verifyOtpChallenge({
+      phoneNumber: cleanPhone,
+      role: targetRole,
+      otp,
+      firebaseIdToken,
+    });
+
+    let accountInfo = await findAccountByPhone(cleanPhone, targetRole);
     let user;
+    let isNewUser = false;
+    let requiresProfileCompletion = false;
 
-    if (isTeacher) {
-      // Teachers MUST already exist in the 'teachers' collection via Admin Panel
-      accountInfo = await findAccountByPhone(cleanPhone, 'TEACHER');
+    if (targetRole === 'TEACHER') {
       if (!accountInfo || !accountInfo.account) {
         return errorResponse(
           res,
@@ -70,66 +146,124 @@ const verifyOtp = async (req, res, next) => {
           statusCodes.FORBIDDEN
         );
       }
-      if (accountInfo.account.status === 'Left' || accountInfo.account.status === 'Inactive') {
-        return errorResponse(
-          res,
-          'Your teacher account is currently inactive. Please contact the academy administrator.',
-          statusCodes.FORBIDDEN
-        );
+      const activeCheck = isAccountActive(accountInfo.account);
+      if (!activeCheck.active) {
+        return errorResponse(res, activeCheck.reason, statusCodes.FORBIDDEN);
       }
       user = accountInfo.account;
+      user.lastSeenAt = new Date();
+      await user.save().catch(() => {});
     } else {
-      // Student login / registration
-      accountInfo = await findAccountByPhone(cleanPhone, 'STUDENT');
-      if (!accountInfo) {
-        // Create new student in dedicated 'students' collection
+      if (!accountInfo || !accountInfo.account) {
+        if (!env.auth.allowStudentSelfSignup) {
+          return errorResponse(
+            res,
+            'No student account found for this phone number. Please contact your academy administrator to enroll first.',
+            statusCodes.FORBIDDEN
+          );
+        }
+
+        const cleanName = typeof name === 'string' ? name.trim() : '';
+        requiresProfileCompletion = !cleanName;
+        isNewUser = true;
+
         user = await Student.create({
-          name: name || `Student ${cleanPhone.slice(-4)}`,
+          name: cleanName || 'Academy Student',
           phoneNumber: cleanPhone,
-          instruments: ['Harmonium'],
+          normalizedPhone: normalizeCanonicalPhone(cleanPhone),
+          instruments: [],
           studentLevel: 'Beginner',
           enrolledCreditBalance: 0,
+          status: 'Active',
+          isActive: true,
         });
         accountInfo = { account: user, type: 'STUDENT' };
       } else {
+        const activeCheck = isAccountActive(accountInfo.account);
+        if (!activeCheck.active) {
+          return errorResponse(res, activeCheck.reason, statusCodes.FORBIDDEN);
+        }
         user = accountInfo.account;
+        user.lastSeenAt = new Date();
+        await user.save().catch(() => {});
       }
     }
 
-    const payload = { userId: user._id, role: user.role || accountInfo.type };
-    const accessToken = jwtHelper.generateAccessToken(payload);
-    const refreshToken = jwtHelper.generateRefreshToken(payload);
+    const tokens = authService.issueSessionTokens(user, targetRole);
 
     return successResponse(
       res,
       {
-        accessToken,
-        refreshToken,
+        accessToken: tokens.accessToken,
+        refreshToken: tokens.refreshToken,
         user,
+        role: tokens.role,
+        isNewUser,
+        requiresProfileCompletion,
       },
       'Authentication successful.'
     );
   } catch (err) {
+    if (err.statusCode) {
+      return errorResponse(res, err.message, err.statusCode);
+    }
     next(err);
   }
 };
 
-// Google OAuth Login
+// Google OAuth Login (strictly verifies Firebase idToken when provided or required)
 const googleAuth = async (req, res, next) => {
   try {
-    const { email, name, avatarUrl, role } = req.body;
-    if (!email) {
-      return errorResponse(res, 'Email is required for Google Sign-In.', statusCodes.BAD_REQUEST);
+    const { email, name, avatarUrl, role, idToken } = req.body;
+    const targetRole = parseLoginRole(role);
+    if (!targetRole) {
+      return errorResponse(res, 'Invalid login role. Must be STUDENT or TEACHER.', statusCodes.BAD_REQUEST);
     }
 
-    const cleanEmail = email.toLowerCase().trim();
-    const isTeacher = role && role.toUpperCase() === 'TEACHER';
-    let accountInfo;
-    let user;
+    let cleanEmail = (email || '').toString().toLowerCase().trim();
+    let resolvedName = typeof name === 'string' ? name.trim() : '';
+    let resolvedAvatar = typeof avatarUrl === 'string' ? avatarUrl.trim() : '';
 
-    if (isTeacher) {
-      // Teachers MUST already exist in the 'teachers' collection via Admin Panel
-      accountInfo = await findAccountByEmail(cleanEmail, 'TEACHER');
+    if (idToken) {
+      let decoded;
+      try {
+        decoded = await verifyFirebaseIdToken(idToken);
+      } catch (tokenErr) {
+        return errorResponse(
+          res,
+          'Invalid or expired Google authentication token. Please sign in again.',
+          statusCodes.UNAUTHORIZED
+        );
+      }
+
+      if (decoded.email_verified === false) {
+        return errorResponse(res, 'Your Google email address is not verified.', statusCodes.UNAUTHORIZED);
+      }
+      if (!decoded.email) {
+        return errorResponse(res, 'Verified email claim missing from Google token.', statusCodes.UNAUTHORIZED);
+      }
+
+      cleanEmail = decoded.email.toLowerCase().trim();
+      if (!resolvedName && decoded.name) {
+        resolvedName = String(decoded.name).trim();
+      }
+      if (!resolvedAvatar && decoded.picture) {
+        resolvedAvatar = String(decoded.picture).trim();
+      }
+    } else if (env.auth.requireGoogleIdToken) {
+      return errorResponse(res, 'Google authentication ID token is required.', statusCodes.BAD_REQUEST);
+    }
+
+    if (!cleanEmail) {
+      return errorResponse(res, 'Valid verified email is required for Google Sign-In.', statusCodes.BAD_REQUEST);
+    }
+
+    let accountInfo = await findAccountByEmail(cleanEmail, targetRole);
+    let user;
+    let isNewUser = false;
+    let requiresProfileCompletion = false;
+
+    if (targetRole === 'TEACHER') {
       if (!accountInfo || !accountInfo.account) {
         return errorResponse(
           res,
@@ -137,53 +271,67 @@ const googleAuth = async (req, res, next) => {
           statusCodes.FORBIDDEN
         );
       }
-      if (accountInfo.account.status === 'Left' || accountInfo.account.status === 'Inactive') {
-        return errorResponse(
-          res,
-          'Your teacher account is currently inactive. Please contact the academy administrator.',
-          statusCodes.FORBIDDEN
-        );
+      const activeCheck = isAccountActive(accountInfo.account);
+      if (!activeCheck.active) {
+        return errorResponse(res, activeCheck.reason, statusCodes.FORBIDDEN);
       }
       user = accountInfo.account;
-      if (avatarUrl && !user.avatarUrl && !user.avatar) {
-        user.avatarUrl = avatarUrl;
-        user.avatar = avatarUrl;
-        await user.save();
+      user.lastSeenAt = new Date();
+      if (resolvedAvatar && !user.avatarUrl && !user.avatar) {
+        user.avatarUrl = resolvedAvatar;
+        user.avatar = resolvedAvatar;
       }
+      await user.save().catch(() => {});
     } else {
-      accountInfo = await findAccountByEmail(cleanEmail, 'STUDENT');
-      if (!accountInfo) {
-        // New user logging in via Google is created in the 'students' collection!
+      if (!accountInfo || !accountInfo.account) {
+        if (!env.auth.allowStudentSelfSignup) {
+          return errorResponse(
+            res,
+            `No student account found for "${cleanEmail}". Please contact your academy administrator to enroll first.`,
+            statusCodes.FORBIDDEN
+          );
+        }
+
+        isNewUser = true;
+        requiresProfileCompletion = !resolvedName;
         user = await Student.create({
-          name: name || 'Student Learner',
+          name: resolvedName || 'Academy Student',
           email: cleanEmail,
-          avatarUrl: avatarUrl || null,
-          avatar: avatarUrl || null,
-          instruments: ['Vocal', 'Harmonium'],
+          avatarUrl: resolvedAvatar || null,
+          avatar: resolvedAvatar || null,
+          instruments: [],
           studentLevel: 'Beginner',
           enrolledCreditBalance: 0,
+          status: 'Active',
+          isActive: true,
         });
         accountInfo = { account: user, type: 'STUDENT' };
       } else {
-        user = accountInfo.account;
-        if (avatarUrl && !user.avatarUrl && !user.avatar) {
-          user.avatarUrl = avatarUrl;
-          user.avatar = avatarUrl;
-          await user.save();
+        const activeCheck = isAccountActive(accountInfo.account);
+        if (!activeCheck.active) {
+          return errorResponse(res, activeCheck.reason, statusCodes.FORBIDDEN);
         }
+        user = accountInfo.account;
+        user.lastSeenAt = new Date();
+        if (resolvedAvatar && !user.avatarUrl && !user.avatar) {
+          user.avatarUrl = resolvedAvatar;
+          user.avatar = resolvedAvatar;
+        }
+        await user.save().catch(() => {});
       }
     }
 
-    const payload = { userId: user._id, role: user.role || accountInfo.type };
-    const accessToken = jwtHelper.generateAccessToken(payload);
-    const refreshToken = jwtHelper.generateRefreshToken(payload);
+    const tokens = authService.issueSessionTokens(user, targetRole);
 
     return successResponse(
       res,
       {
-        accessToken,
-        refreshToken,
+        accessToken: tokens.accessToken,
+        refreshToken: tokens.refreshToken,
         user,
+        role: tokens.role,
+        isNewUser,
+        requiresProfileCompletion,
       },
       'Google sign-in successful.'
     );
@@ -195,28 +343,29 @@ const googleAuth = async (req, res, next) => {
 // Get current authenticated user profile
 const getMe = async (req, res, next) => {
   try {
-    if (req.user && req.user.userId === 'dev_admin_id') {
-      return successResponse(res, {
-        user: {
-          _id: 'dev_admin_id',
-          name: 'Development Admin',
-          role: ROLES.ADMIN,
-          status: 'Active',
-        },
-      });
+    if (req.user?.userId === 'dev_admin_id') {
+      if (env.isProduction || (!req.user.isDevAdmin && !req.user.isApiAdmin)) {
+        return errorResponse(res, 'Authentication required.', statusCodes.UNAUTHORIZED);
+      }
+      const devInfo = await findAccountById('dev_admin_id', { includeDevAdmin: true });
+      return successResponse(res, { user: devInfo.account, role: 'ADMIN' });
     }
 
-    const accountInfo = await findAccountById(req.user.userId);
-    if (!accountInfo) {
-      return errorResponse(res, 'Account not found.', statusCodes.NOT_FOUND);
+    const resolved = await authService.resolveActiveAccountById(req.user?.userId);
+    if (resolved.error) {
+      return errorResponse(res, resolved.error, resolved.statusCode);
     }
-    return successResponse(res, { user: accountInfo.account });
+
+    return successResponse(res, {
+      user: resolved.accountInfo.account,
+      role: resolved.accountInfo.account.role || resolved.accountInfo.type,
+    });
   } catch (err) {
     next(err);
   }
 };
 
-// Refresh session token
+// Refresh session token (validates account still exists & is active + enforces role match)
 const refreshToken = async (req, res, next) => {
   try {
     const incomingRefreshToken = req.body.refreshToken || req.body.token;
@@ -231,24 +380,54 @@ const refreshToken = async (req, res, next) => {
       return errorResponse(res, 'Invalid or expired refresh token. Please log in again.', statusCodes.UNAUTHORIZED);
     }
 
-    const accountInfo = await findAccountById(decoded.userId);
-    if (!accountInfo) {
-      return errorResponse(res, 'Account no longer exists.', statusCodes.NOT_FOUND);
+    if (!decoded || !decoded.userId || (decoded.userId === 'dev_admin_id' && env.isProduction)) {
+      return errorResponse(res, 'Invalid refresh token payload.', statusCodes.UNAUTHORIZED);
     }
 
-    const payload = { userId: accountInfo.account._id, role: accountInfo.account.role || accountInfo.type };
-    const newAccessToken = jwtHelper.generateAccessToken(payload);
-    const newRefreshToken = jwtHelper.generateRefreshToken(payload);
+    const resolved = await authService.resolveActiveAccountById(decoded.userId);
+    if (resolved.error) {
+      return errorResponse(res, resolved.error, resolved.statusCode);
+    }
+
+    const { accountInfo } = resolved;
+    const actualRole = (accountInfo.account.role || accountInfo.type || '').toUpperCase();
+    if (decoded.role && actualRole && decoded.role.toUpperCase() !== actualRole) {
+      return errorResponse(res, 'Session role mismatch. Please log in again.', statusCodes.FORBIDDEN);
+    }
+
+    if (typeof accountInfo.account.save === 'function') {
+      accountInfo.account.lastSeenAt = new Date();
+      await accountInfo.account.save().catch(() => {});
+    }
+
+    const tokens = authService.issueSessionTokens(accountInfo.account, actualRole);
 
     return successResponse(
       res,
       {
-        accessToken: newAccessToken,
-        refreshToken: newRefreshToken,
+        accessToken: tokens.accessToken,
+        refreshToken: tokens.refreshToken,
         user: accountInfo.account,
+        role: tokens.role,
       },
       'Session token refreshed successfully.'
     );
+  } catch (err) {
+    next(err);
+  }
+};
+
+// Clean sign-out: removes device FCM push token so notifications stop for the previous account
+const logout = async (req, res, next) => {
+  try {
+    const fcmToken = req.body?.fcmToken;
+    const userId = req.user?.userId;
+
+    if (fcmToken && userId && userId !== 'dev_admin_id') {
+      await fcmService.unregisterToken(userId, fcmToken);
+    }
+
+    return successResponse(res, { loggedOut: true }, 'Signed out successfully.');
   } catch (err) {
     next(err);
   }
@@ -260,4 +439,5 @@ module.exports = {
   googleAuth,
   getMe,
   refreshToken,
+  logout,
 };

@@ -1,28 +1,31 @@
-const User = require('../models/User');
 const jwtHelper = require('../utils/jwtHelper');
-const { ROLES } = require('../constants/roles');
+const { findAccountById, isAccountActive } = require('../utils/userLocator');
 
 class AuthService {
-  async authenticateOtp(phoneNumber, otp, name) {
-    let user = await User.findOne({ phoneNumber });
-    if (!user) {
-      user = await User.create({
-        name: name || `Student ${phoneNumber.slice(-4)}`,
-        phoneNumber,
-        role: ROLES.STUDENT,
-        enrolledCreditBalance: 0, // Default zero credit balance
-      });
-    }
-
-    const payload = { userId: user._id, role: user.role };
+  /**
+   * Generates access + refresh JWT pair and refreshes lastSeenAt timestamp.
+   */
+  issueSessionTokens(account, roleOverride = null) {
+    const resolvedRole = (roleOverride || account.role || 'STUDENT').toUpperCase();
+    const payload = {
+      userId: account._id ? account._id.toString() : account.id,
+      role: resolvedRole,
+    };
     const accessToken = jwtHelper.generateAccessToken(payload);
     const refreshToken = jwtHelper.generateRefreshToken(payload);
-
-    return { user, accessToken, refreshToken };
+    return { accessToken, refreshToken, role: resolvedRole };
   }
 
-  async getUserById(userId) {
-    return await User.findById(userId);
+  async resolveActiveAccountById(userId) {
+    const accountInfo = await findAccountById(userId, { includeDevAdmin: false });
+    if (!accountInfo || !accountInfo.account) {
+      return { error: 'Account no longer exists.', statusCode: 404 };
+    }
+    const activeCheck = isAccountActive(accountInfo.account);
+    if (!activeCheck.active) {
+      return { error: activeCheck.reason, statusCode: 403 };
+    }
+    return { accountInfo };
   }
 }
 

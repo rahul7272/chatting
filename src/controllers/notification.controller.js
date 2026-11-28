@@ -301,7 +301,14 @@ const getMyNotifications = async (req, res, next) => {
 const markAsRead = async (req, res, next) => {
   try {
     const { id } = req.params;
-    const userId = req.user?.userId || req.body.userId || 'dev_user';
+    const isAdminSession = Boolean(req.user?.isDevAdmin || req.user?.isApiAdmin);
+    const userId = isAdminSession
+      ? (req.body?.userId || req.user?.userId)
+      : req.user?.userId;
+
+    if (!userId) {
+      return errorResponse(res, 'Authentication required.', statusCodes.UNAUTHORIZED);
+    }
 
     if (!id) {
       return errorResponse(res, 'Notification ID is required.', statusCodes.BAD_REQUEST);

@@ -74,7 +74,7 @@ async function hydrateLedgerEntries(records) {
       ...r,
       classDate: resolvedClassDate,
       sessionTime,
-      attendanceStatus: attDoc?.status || 'PRESENT',
+      attendanceStatus: r.attendanceStatus || attDoc?.status || 'PRESENT',
       studentFee: sFee,
       totalPackageClasses: tPkg,
       commissionPercent: cPct,
@@ -134,10 +134,16 @@ exports.getLedgerRecords = async (req, res) => {
     const query = {};
 
     if (teacherId && teacherId !== 'ALL') {
-      query.teacherId = teacherId;
+      const tIdObj = mongoose.Types.ObjectId.isValid(teacherId)
+        ? [teacherId.toString(), new mongoose.Types.ObjectId(teacherId)]
+        : [teacherId.toString()];
+      query.teacherId = { $in: tIdObj };
     }
     if (groupId && groupId !== 'ALL') {
-      query.groupId = groupId;
+      const gIdObj = mongoose.Types.ObjectId.isValid(groupId)
+        ? [groupId.toString(), new mongoose.Types.ObjectId(groupId)]
+        : [groupId.toString()];
+      query.groupId = { $in: gIdObj };
     }
     if (status && status !== 'ALL') {
       query.status = status.toUpperCase();
@@ -284,18 +290,24 @@ exports.processBatchPayout = async (req, res) => {
   try {
     const {
       ledgerIds,
+      teacherId,
+      startDate,
+      endDate,
       payoutBatchId,
       paymentMethod = 'BANK_TRANSFER',
       paymentReference = '',
       notes = '',
     } = req.body;
 
-    if (!Array.isArray(ledgerIds) || ledgerIds.length === 0) {
-      return errorResponse(res, 'ledgerIds array is required for batch processing', statusCodes.BAD_REQUEST);
+    if ((!Array.isArray(ledgerIds) || ledgerIds.length === 0) && !teacherId) {
+      return errorResponse(res, 'ledgerIds array or teacherId is required for batch payout processing', statusCodes.BAD_REQUEST);
     }
 
     const result = await payoutService.markBatchProcessed({
       ledgerIds,
+      teacherId,
+      startDate,
+      endDate,
       payoutBatchId,
       paymentMethod,
       paymentReference,
@@ -311,6 +323,8 @@ exports.processBatchPayout = async (req, res) => {
       newValue: {
         batchId: result.batchId,
         count: result.modifiedCount,
+        totalAmount: result.totalAmount,
+        teacherId,
         paymentMethod,
         paymentReference,
         notes,
@@ -320,7 +334,8 @@ exports.processBatchPayout = async (req, res) => {
     return successResponse(res, {
       batchId: result.batchId,
       processedCount: result.modifiedCount,
-    }, `Successfully processed batch ${result.batchId} with ${result.modifiedCount} records`, statusCodes.OK);
+      totalAmount: result.totalAmount,
+    }, `Successfully processed batch ${result.batchId} with ${result.modifiedCount} records (₹${result.totalAmount || 0})`, statusCodes.OK);
   } catch (error) {
     console.error('Error processing payout batch:', error);
     return errorResponse(res, 'Failed to process payout batch: ' + error.message, statusCodes.INTERNAL_SERVER_ERROR);
@@ -370,7 +385,7 @@ exports.reversePayout = async (req, res) => {
  */
 exports.getTeachersSummary = async (req, res) => {
   try {
-    const { startDate, endDate } = req.query;
+    const { startDate, endDate, teacherId } = req.query;
     const filter = {};
     if (startDate || endDate) {
       filter.classDate = {};
@@ -380,6 +395,9 @@ exports.getTeachersSummary = async (req, res) => {
         eDate.setHours(23, 59, 59, 999);
         filter.classDate.$lte = eDate;
       }
+    }
+    if (teacherId && teacherId !== 'ALL') {
+      filter.teacherId = teacherId;
     }
 
     const summary = await payoutService.getTeachersSummary(filter);
@@ -460,13 +478,47 @@ exports.recalculatePending = async (req, res) => {
 
     for (const record of pendingRecords) {
       if (record.attendanceId) {
+        const attDoc = await Attendance.findById(record.attendanceId).lean().catch(() => null);
+        const attStatus = attDoc?.status === 'ABSENT' ? 'ABSENT' : (record.attendanceStatus || 'PRESENT');
         await payoutService.recordTeacherEarning({
           teacherId: record.teacherId,
           studentId: record.studentId,
           groupId: record.groupId,
           attendanceId: record.attendanceId,
           classDate: record.classDate,
+          attendanceStatus: attStatus,
         });
+        updatedCount++;
+      }
+    }
+
+    // Also scan and sync any Attendance records with status 'PRESENT' or 'ABSENT' (creditDeducted: true) missing a ledger entry
+    const attFilter = {
+      status: { $in: ['PRESENT', 'ABSENT'] },
+      creditDeducted: true,
+    };
+    if (teacherId && teacherId !== 'ALL') {
+      attFilter.teacherId = teacherId;
+    }
+    if (date) {
+      const start = new Date(date);
+      const end = new Date(date);
+      end.setHours(23, 59, 59, 999);
+      attFilter.classDate = { $gte: start, $lte: end };
+    }
+    const eligibleAttendances = await Attendance.find(attFilter).lean();
+    for (const att of eligibleAttendances) {
+      const existing = await TeacherLedger.findOne({ attendanceId: att._id.toString() });
+      if (!existing && att.teacherId) {
+        await payoutService.recordTeacherEarning({
+          teacherId: att.teacherId,
+          studentId: att.studentId,
+          groupId: att.groupId,
+          attendanceId: att._id,
+          classDate: att.classDate,
+          attendanceStatus: att.status,
+        });
+        await Attendance.updateOne({ _id: att._id }, { $set: { payoutCalculated: true } });
         updatedCount++;
       }
     }

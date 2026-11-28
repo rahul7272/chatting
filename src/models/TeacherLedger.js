@@ -70,6 +70,13 @@ const TeacherLedgerSchema = new mongoose.Schema(
       type: Date,
       index: true,
     },
+    // Student Attendance Status: 'PRESENT' vs 'ABSENT' (unexcused absence)
+    attendanceStatus: {
+      type: String,
+      enum: ['PRESENT', 'ABSENT'],
+      default: 'PRESENT',
+      index: true,
+    },
     // Payout Lifecycle Status
     status: {
       type: String,
