@@ -21,16 +21,25 @@ class FcmService {
     if (!Array.isArray(tokens) || !Array.isArray(responses) || responses.length === 0) return;
 
     const deadTokens = [];
+    let hasMismatchError = false;
     responses.forEach((resp, idx) => {
       if (!resp || resp.success) return;
       const code = resp.error?.code || '';
-      if (
+      if (code === 'messaging/mismatched-credential') {
+        hasMismatchError = true;
+      } else if (
         code === 'messaging/registration-token-not-registered' ||
         code === 'messaging/invalid-registration-token'
       ) {
         if (tokens[idx]) deadTokens.push(tokens[idx]);
       }
     });
+
+    if (hasMismatchError) {
+      logger.warn(
+        '[FCM Error] SenderId mismatch (messaging/mismatched-credential): Firebase service account project does not match the mobile app google-services.json / firebase_options.dart project.'
+      );
+    }
 
     if (deadTokens.length === 0) return;
     await Promise.all([
@@ -202,7 +211,7 @@ class FcmService {
       } else if (targetAudience === 'BATCH_GROUPS' && Array.isArray(targetGroupIds) && targetGroupIds.length > 0) {
         // Resolve enrolled student & teacher IDs directly from Group + Student.batchIds + Teacher.assignedBatchIds
         const targetGroups = await Group.find({ _id: { $in: targetGroupIds } })
-          .select('studentIds teacherIds teacherId')
+          .select('studentIds teacherIds teacherId members')
           .lean();
 
         const groupMemberStudentIds = [];
@@ -211,6 +220,13 @@ class FcmService {
           (g.studentIds || []).forEach((id) => id && groupMemberStudentIds.push(id));
           (g.teacherIds || []).forEach((id) => id && groupMemberTeacherIds.push(id));
           if (g.teacherId) groupMemberTeacherIds.push(g.teacherId);
+          (g.members || []).forEach((m) => {
+            const memberId = m?.userId || m?._id || m?.id || m;
+            if (memberId) {
+              groupMemberStudentIds.push(memberId);
+              groupMemberTeacherIds.push(memberId);
+            }
+          });
         });
 
         const studentQuery = {
@@ -329,8 +345,8 @@ class FcmService {
         ]);
       }
 
-      // Subscribe token to role topics for fallback topic compatibility
-      if (admin.apps && admin.apps.length > 0) {
+      // Subscribe token to role topics for fallback topic compatibility when messaging is configured
+      if (this._isMessagingReady()) {
         await admin.messaging().subscribeToTopic([cleanToken], 'all').catch(() => {});
         const upperRole = (role || '').toUpperCase();
         if (upperRole === 'STUDENT') {
@@ -341,6 +357,10 @@ class FcmService {
           await admin.messaging().unsubscribeFromTopic([cleanToken], 'students').catch(() => {});
         }
         logger.info(`[FCM] Device token registered for user: ${userId || 'anonymous'}`);
+      } else {
+        logger.info(
+          `[FCM] Device token saved for user: ${userId || 'anonymous'} (topic subscription skipped: service account not configured).`
+        );
       }
     } catch (e) {
       logger.warn(`[FCM Token Registration Warning]: ${e.message}`);
@@ -365,8 +385,7 @@ class FcmService {
         ]);
       }
 
-      initFirebase();
-      if (admin.apps && admin.apps.length > 0) {
+      if (this._isMessagingReady()) {
         await Promise.all([
           admin.messaging().unsubscribeFromTopic([cleanToken], 'students').catch(() => {}),
           admin.messaging().unsubscribeFromTopic([cleanToken], 'teachers').catch(() => {}),
@@ -452,9 +471,8 @@ class FcmService {
           });
           mentionTokens = [...new Set(mentionTokens)].filter((t) => typeof t === 'string' && t.length > 10);
 
-          if (mentionTokens.length > 0 && admin.apps && admin.apps.length > 0) {
-            await admin.messaging().sendEachForMulticast({
-              tokens: mentionTokens,
+          if (mentionTokens.length > 0 && this._isMessagingReady()) {
+            const sentCount = await this._sendMulticastInChunks(mentionTokens, {
               notification: {
                 title: `@${senderName} mentioned you in ${groupTitle || 'Batch'}`,
                 body: body,
@@ -476,7 +494,7 @@ class FcmService {
                 },
               },
             });
-            logger.info(`[FCM Mention Notification] Sent to ${mentionTokens.length} devices.`);
+            logger.info(`[FCM Mention Notification] Sent to ${sentCount} of ${mentionTokens.length} devices.`);
           }
         } catch (mentionPushErr) {
           logger.warn(`[FCM Mention Warning]: ${mentionPushErr.message}`);
@@ -519,9 +537,8 @@ class FcmService {
 
       const tokens = (student?.fcmTokens || []).filter((t) => typeof t === 'string' && t.length > 10);
 
-      if (tokens.length > 0 && admin.apps && admin.apps.length > 0) {
-        await admin.messaging().sendEachForMulticast({
-          tokens,
+      if (tokens.length > 0 && this._isMessagingReady()) {
+        const sentCount = await this._sendMulticastInChunks(tokens, {
           notification: { title, body },
           data: {
             screen: 'attendance',
@@ -550,7 +567,7 @@ class FcmService {
             },
           },
         });
-        logger.info(`[FCM Attendance Push] Sent to student ${studentId}`);
+        logger.info(`[FCM Attendance Push] Sent to student ${studentId} (${sentCount} device(s)).`);
       } else {
         logger.info(`[FCM Attendance Simulated] Sent to student ${studentId}: "${title} - ${body}"`);
       }
@@ -598,15 +615,17 @@ class FcmService {
       },
     };
 
-    if (tokens.length > 0 && admin.apps && admin.apps.length > 0) {
-      const res = await admin.messaging().sendEachForMulticast({
-        tokens,
-        ...messagePayload,
-      });
-      return { success: true, sentCount: res.successCount, totalTokens: tokens.length };
+    if (tokens.length > 0 && this._isMessagingReady()) {
+      const sentCount = await this._sendMulticastInChunks(tokens, messagePayload);
+      return { success: true, sentCount, totalTokens: tokens.length };
     } else {
       logger.info(`[FCM Single Push Simulated] "${title}": "${body}"`);
-      return { success: true, simulated: true, totalTokens: tokens.length };
+      return {
+        success: true,
+        simulated: true,
+        fcmConfigured: this._isMessagingReady(),
+        totalTokens: tokens.length,
+      };
     }
   }
 }

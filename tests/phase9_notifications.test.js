@@ -363,23 +363,154 @@ test('6. checkAlertSlotStatus obeys global master switch, window switch, and per
   }
 });
 
-test('7. firebase config loads service account credentials from FIREBASE_CLIENT_EMAIL / FIREBASE_PRIVATE_KEY env vars cleanly', () => {
-  const { _loadServiceAccountFromEnv } = require('../src/config/firebase');
+test('7. firebase config resolves client project metadata, detects service account file, and reports mismatch status', () => {
+  const { _loadServiceAccountFromEnv, _resolveClientProjectConfig, _findServiceAccountFile, getFirebaseStatus } = require('../src/config/firebase');
   const prevEmail = process.env.FIREBASE_CLIENT_EMAIL;
   const prevKey = process.env.FIREBASE_PRIVATE_KEY;
+  const prevB64 = process.env.FIREBASE_SERVICE_ACCOUNT_BASE64;
 
   try {
-    process.env.FIREBASE_CLIENT_EMAIL = 'firebase-adminsdk@chatiing-b9ee4.iam.gserviceaccount.com';
-    process.env.FIREBASE_PRIVATE_KEY = '-----BEGIN PRIVATE KEY-----\\nabc\\n-----END PRIVATE KEY-----';
+    const projectCfg = _resolveClientProjectConfig();
+    assert.equal(projectCfg.projectId, 'chatiing-b9ee4');
+    assert.equal(projectCfg.storageBucket, 'chatiing-b9ee4.firebasestorage.app');
 
-    const loaded = _loadServiceAccountFromEnv();
-    assert.ok(loaded);
-    assert.equal(loaded.client_email, 'firebase-adminsdk@chatiing-b9ee4.iam.gserviceaccount.com');
-    assert.ok(loaded.private_key.includes('\n'));
+    const detectedFile = _findServiceAccountFile();
+    const status = getFirebaseStatus();
+    assert.equal(status.clientProjectId, 'chatiing-b9ee4');
+    assert.equal(typeof status.projectMismatch, 'boolean');
+    if (detectedFile) {
+      assert.ok(detectedFile.endsWith('.json'));
+      assert.equal(status.fcmConfigured, true);
+    }
+
+    // Case A: FIREBASE_CLIENT_EMAIL + quoted FIREBASE_PRIVATE_KEY
+    process.env.FIREBASE_CLIENT_EMAIL = 'firebase-adminsdk@chatiing-b9ee4.iam.gserviceaccount.com';
+    process.env.FIREBASE_PRIVATE_KEY = '"-----BEGIN PRIVATE KEY-----\\nabc\\n-----END PRIVATE KEY-----"';
+
+    const loadedEnv = _loadServiceAccountFromEnv();
+    assert.ok(loadedEnv);
+    assert.equal(loadedEnv.client_email, 'firebase-adminsdk@chatiing-b9ee4.iam.gserviceaccount.com');
+    assert.ok(loadedEnv.private_key.startsWith('-----BEGIN PRIVATE KEY-----'));
+    assert.ok(loadedEnv.private_key.includes('\n'));
+
+    // Case B: FIREBASE_SERVICE_ACCOUNT_BASE64 (takes priority for Hostinger / container envs)
+    const sampleJson = JSON.stringify({
+      type: 'service_account',
+      project_id: 'chatiing-b9ee4',
+      client_email: 'b64-adminsdk@chatiing-b9ee4.iam.gserviceaccount.com',
+      private_key: '-----BEGIN PRIVATE KEY-----\\nxyz\\n-----END PRIVATE KEY-----\\n',
+    });
+    process.env.FIREBASE_SERVICE_ACCOUNT_BASE64 = Buffer.from(sampleJson, 'utf8').toString('base64');
+
+    const loadedB64 = _loadServiceAccountFromEnv();
+    assert.ok(loadedB64);
+    assert.equal(loadedB64.client_email, 'b64-adminsdk@chatiing-b9ee4.iam.gserviceaccount.com');
+    assert.ok(loadedB64.private_key.includes('\n'));
   } finally {
     if (prevEmail === undefined) delete process.env.FIREBASE_CLIENT_EMAIL;
     else process.env.FIREBASE_CLIENT_EMAIL = prevEmail;
     if (prevKey === undefined) delete process.env.FIREBASE_PRIVATE_KEY;
     else process.env.FIREBASE_PRIVATE_KEY = prevKey;
+    if (prevB64 === undefined) delete process.env.FIREBASE_SERVICE_ACCOUNT_BASE64;
+    else process.env.FIREBASE_SERVICE_ACCOUNT_BASE64 = prevB64;
+  }
+});
+
+test('8. fcmService skips messaging in sendAttendanceNotification & sendSinglePush when _isMessagingReady is false', async () => {
+  const origStudentFindById = Student.findById;
+  const origUserFindById = User.findById;
+  const origTeacherFindById = Teacher.findById;
+  const origIsMessagingReady = fcmService._isMessagingReady;
+  const origSendChunks = fcmService._sendMulticastInChunks;
+
+  let chunksCalled = false;
+  try {
+    Student.findById = () => leanQuery({ fcmTokens: ['token_student_1234567890'] });
+    User.findById = () => leanQuery(null);
+    Teacher.findById = () => leanQuery(null);
+    fcmService._isMessagingReady = () => false;
+    fcmService._sendMulticastInChunks = async () => {
+      chunksCalled = true;
+      return 1;
+    };
+
+    await fcmService.sendAttendanceNotification({
+      studentId: new mongoose.Types.ObjectId(),
+      status: 'PRESENT',
+      batchTitle: 'Vocal Batch',
+      classDate: '2026-11-29',
+    });
+
+    const singleRes = await fcmService.sendSinglePush({
+      userId: new mongoose.Types.ObjectId(),
+      title: 'Test',
+      body: 'Body',
+    });
+
+    assert.equal(chunksCalled, false);
+    assert.equal(singleRes.simulated, true);
+    assert.equal(singleRes.fcmConfigured, false);
+  } finally {
+    Student.findById = origStudentFindById;
+    User.findById = origUserFindById;
+    Teacher.findById = origTeacherFindById;
+    fcmService._isMessagingReady = origIsMessagingReady;
+    fcmService._sendMulticastInChunks = origSendChunks;
+  }
+});
+
+test('9. group.controller sendAnnouncement persists Notification and dispatches FCM push', async () => {
+  const groupController = require('../src/controllers/group.controller');
+  const chatService = require('../src/services/chat.service');
+  const origGroupFindById = Group.findById;
+  const origNotifCreate = Notification.create;
+  const origDispatchFcm = fcmService.dispatchNotification;
+  const origSendSystem = chatService.sendSystemMessage;
+
+  const dispatched = [];
+  const created = [];
+  try {
+    const gid = new mongoose.Types.ObjectId();
+    const sid = new mongoose.Types.ObjectId();
+    Group.findById = async () => ({
+      _id: gid,
+      title: 'Tabla Morning',
+      studentIds: [sid],
+      teacherIds: [],
+      announcements: [],
+      activityLogs: [],
+      save: async () => {},
+    });
+    Notification.create = async (doc) => {
+      const saved = { _id: new mongoose.Types.ObjectId(), ...doc };
+      created.push(saved);
+      return saved;
+    };
+    fcmService.dispatchNotification = async (n) => {
+      dispatched.push(n);
+    };
+    chatService.sendSystemMessage = async () => ({});
+
+    const res = createMockRes();
+    await groupController.sendAnnouncement(
+      {
+        params: { id: gid.toString() },
+        body: { title: 'Holiday Tomorrow', message: 'Class shifted to Friday', target: 'STUDENTS_ONLY' },
+        user: { name: 'Admin' },
+      },
+      res,
+      (e) => { throw e; }
+    );
+
+    assert.equal(res.statusCode, 200);
+    assert.equal(created.length, 1);
+    assert.equal(created[0].targetAudience, 'BATCH_GROUPS');
+    assert.deepEqual(created[0].targetUserIds, [sid.toString()]);
+    assert.equal(dispatched.length, 1);
+  } finally {
+    Group.findById = origGroupFindById;
+    Notification.create = origNotifCreate;
+    fcmService.dispatchNotification = origDispatchFcm;
+    chatService.sendSystemMessage = origSendSystem;
   }
 });

@@ -12,7 +12,7 @@ const statusCodes = require('../constants/statusCodes');
 const { broadcast, broadcastToUsers } = require('../config/socket');
 const socketEvents = require('../constants/socketEvents');
 const fcmService = require('../services/fcm.service');
-const { isFirebaseServiceAccountConfigured } = require('../config/firebase');
+const { isFirebaseServiceAccountConfigured, getFirebaseStatus } = require('../config/firebase');
 const {
   parseTimeToMinutes,
   resolveValidTimeZone,
@@ -251,6 +251,7 @@ const getMyNotifications = async (req, res, next) => {
       const groups = await Group.find({
         $or: [
           { studentIds: userId },
+          { teacherId: userId },
           { teacherIds: userId },
           { 'members.userId': userId },
         ],
@@ -895,7 +896,11 @@ const triggerTestAlert = async (req, res, next) => {
 
     return successResponse(
       res,
-      { notification, fcmConfigured: isFirebaseServiceAccountConfigured() },
+      {
+        notification,
+        fcmConfigured: isFirebaseServiceAccountConfigured(),
+        firebaseStatus: getFirebaseStatus(),
+      },
       labelMap[windowKey] || `Alert dispatched to ${group.title}.`
     );
   } catch (err) {
@@ -1259,9 +1264,11 @@ const getUpcomingNotifications = async (req, res, next) => {
 
     upcoming.sort((a, b) => new Date(a.fireAtIso).getTime() - new Date(b.fireAtIso).getTime());
 
+    const firebaseStatus = getFirebaseStatus();
     return successResponse(res, {
       serverTimeIso: now.toISOString(),
       fcmConfigured: isFirebaseServiceAccountConfigured(),
+      firebaseStatus,
       settings,
       summary: {
         totalBatches: groups.length,

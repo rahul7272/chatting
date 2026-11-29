@@ -4,6 +4,7 @@ const User = require('../models/User');
 const Student = require('../models/Student');
 const Teacher = require('../models/Teacher');
 const Message = require('../models/Message');
+const Notification = require('../models/Notification');
 const { findAccountById } = require('../utils/userLocator');
 const { successResponse, errorResponse } = require('../utils/response');
 const statusCodes = require('../constants/statusCodes');
@@ -11,6 +12,7 @@ const { ROLES } = require('../constants/roles');
 const { broadcast } = require('../config/socket');
 const socketEvents = require('../constants/socketEvents');
 const chatService = require('../services/chat.service');
+const fcmService = require('../services/fcm.service');
 
 /**
  * Helper to populate teacher and students with all profile fields from Student and Teacher models
@@ -1218,8 +1220,41 @@ const sendAnnouncement = async (req, res, next) => {
 
     await group.save();
 
+    let targetUserIds = [];
+    if (target === 'STUDENTS_ONLY') {
+      targetUserIds = (group.studentIds || []).map((sid) => sid.toString());
+    } else if (target === 'TEACHER_ONLY') {
+      const tSet = new Set((group.teacherIds || []).map((tid) => tid.toString()));
+      if (group.teacherId) tSet.add(group.teacherId.toString());
+      targetUserIds = [...tSet];
+    }
+
+    let notification = null;
+    try {
+      notification = await Notification.create({
+        title: title.trim(),
+        message: message.trim(),
+        type: 'ANNOUNCEMENT',
+        priority: 'STANDARD',
+        targetAudience: 'BATCH_GROUPS',
+        targetGroupIds: [group._id],
+        targetGroupTitles: [group.title],
+        ...(targetUserIds.length > 0 ? { targetUserIds } : {}),
+        classId: group._id,
+        classTitle: group.title,
+        actionUrl: `/chat/${id}`,
+        sentBy: req.user?.name || 'Admin',
+        sentAt: new Date(),
+      });
+    } catch (notifErr) {
+      console.warn('[Group Announcement Notification Warning]:', notifErr.message);
+    }
+
     try {
       broadcast(socketEvents.GROUP_UPDATED, group, id);
+      if (notification) {
+        broadcast('new_notification', notification, id);
+      }
       chatService.sendSystemMessage(id, `📢 Announcement: ${title.trim()}\n${message.trim()}`, {
         action: 'ANNOUNCEMENT',
         title: title.trim(),
@@ -1227,6 +1262,12 @@ const sendAnnouncement = async (req, res, next) => {
       });
     } catch (e) {
       console.warn('[Broadcast Error in sendAnnouncement]:', e.message);
+    }
+
+    if (notification) {
+      fcmService.dispatchNotification(notification).catch((fcmErr) => {
+        console.warn('[FCM Group Announcement Warning]:', fcmErr.message);
+      });
     }
 
     return successResponse(res, { announcements: group.announcements }, 'Announcement broadcast successfully.');

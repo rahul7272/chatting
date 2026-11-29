@@ -1,7 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const notificationController = require('../controllers/notification.controller');
-const { authenticate } = require('../middleware/auth.middleware');
+const { authenticate, optionalAuthenticate } = require('../middleware/auth.middleware');
 
 // Send announcements and notifications
 router.post('/send', authenticate, notificationController.sendNotification);
@@ -29,8 +29,8 @@ router.patch('/batch-alerts/:groupId/toggle', authenticate, notificationControll
 // User-specific notifications (Students / Teachers)
 router.get('/my', authenticate, notificationController.getMyNotifications);
 router.post('/:id/read', authenticate, notificationController.markAsRead);
-router.post('/device-token', notificationController.registerDeviceToken);
-router.post('/send-single', notificationController.sendSinglePush);
+router.post('/device-token', optionalAuthenticate, notificationController.registerDeviceToken);
+router.post('/send-single', authenticate, notificationController.sendSinglePush);
 
 // Management
 router.delete('/bulk-delete', authenticate, notificationController.bulkDeleteNotifications);

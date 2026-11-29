@@ -4,27 +4,98 @@ const fs = require('fs');
 const logger = require('../utils/logger');
 
 let firebaseApp = null;
+let clientAuthApp = null;
 let hasServiceAccount = false;
+let activeServiceAccountProjectId = null;
+
+/**
+ * Reads shared Flutter/Firebase project metadata from repo firebase.json,
+ * falling back to the project configured in lib/firebase_options.dart.
+ */
+const _resolveClientProjectConfig = () => {
+  const defaultProjectId = (process.env.FIREBASE_PROJECT_ID || '').trim() || 'chatiing-b9ee4';
+  const defaultBucket = `${defaultProjectId}.firebasestorage.app`;
+
+  try {
+    const firebaseJsonPath = path.resolve(__dirname, '../../../firebase.json');
+    if (fs.existsSync(firebaseJsonPath)) {
+      const parsed = JSON.parse(fs.readFileSync(firebaseJsonPath, 'utf8'));
+      const dartProject = parsed?.flutter?.platforms?.dart?.['lib/firebase_options.dart']?.projectId;
+      const androidProject = parsed?.flutter?.platforms?.android?.default?.projectId;
+      const projectId = (process.env.FIREBASE_PROJECT_ID || dartProject || androidProject || 'chatiing-b9ee4').trim();
+      return {
+        projectId,
+        storageBucket: `${projectId}.firebasestorage.app`,
+      };
+    }
+  } catch (_) {}
+
+  return { projectId: defaultProjectId, storageBucket: defaultBucket };
+};
+
+const _normalizePrivateKey = (rawKey) => {
+  if (!rawKey) return '';
+  return String(rawKey)
+    .trim()
+    .replace(/^['"]|['"]$/g, '')
+    .replace(/\\n/g, '\n');
+};
+
+const _normalizeServiceAccount = (parsed, fallbackProjectId) => {
+  if (!parsed || typeof parsed !== 'object') return null;
+  if (!parsed.client_email || !parsed.private_key) return null;
+  return {
+    ...parsed,
+    project_id: (parsed.project_id || fallbackProjectId || 'chatiing-b9ee4').trim(),
+    client_email: String(parsed.client_email).trim(),
+    private_key: _normalizePrivateKey(parsed.private_key),
+  };
+};
 
 const _loadServiceAccountFromEnv = () => {
+  const { projectId } = _resolveClientProjectConfig();
+
+  if (process.env.FIREBASE_SERVICE_ACCOUNT_BASE64) {
+    try {
+      const decoded = Buffer.from(process.env.FIREBASE_SERVICE_ACCOUNT_BASE64.trim(), 'base64').toString('utf8');
+      const normalized = _normalizeServiceAccount(JSON.parse(decoded), projectId);
+      if (normalized) return normalized;
+    } catch (_) {}
+  }
+
   if (process.env.FIREBASE_SERVICE_ACCOUNT_JSON) {
     try {
-      const parsed = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT_JSON);
-      if (parsed && parsed.private_key && parsed.client_email) {
-        parsed.private_key = String(parsed.private_key).replace(/\\n/g, '\n');
-        return parsed;
-      }
+      const normalized = _normalizeServiceAccount(JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT_JSON), projectId);
+      if (normalized) return normalized;
     } catch (_) {}
   }
 
   if (process.env.FIREBASE_CLIENT_EMAIL && process.env.FIREBASE_PRIVATE_KEY) {
-    return {
-      project_id: process.env.FIREBASE_PROJECT_ID || 'chatiing-b9ee4',
-      client_email: process.env.FIREBASE_CLIENT_EMAIL.trim(),
-      private_key: process.env.FIREBASE_PRIVATE_KEY.replace(/\\n/g, '\n'),
-    };
+    return _normalizeServiceAccount(
+      {
+        project_id: projectId,
+        client_email: process.env.FIREBASE_CLIENT_EMAIL,
+        private_key: process.env.FIREBASE_PRIVATE_KEY,
+      },
+      projectId
+    );
   }
   return null;
+};
+
+const _isValidServiceAccountJsonFile = (filePath) => {
+  try {
+    if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) return false;
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    return Boolean(
+      parsed &&
+        parsed.type === 'service_account' &&
+        parsed.client_email &&
+        parsed.private_key
+    );
+  } catch (_) {
+    return false;
+  }
 };
 
 const _findServiceAccountFile = () => {
@@ -35,23 +106,32 @@ const _findServiceAccountFile = () => {
     path.resolve(process.cwd(), configured),
     path.resolve(backendRoot, configured),
     path.resolve(backendRoot, 'config/firebaseServiceAccount.json'),
+    path.resolve(backendRoot, 'src/config/firebaseServiceAccount.json'),
+    path.resolve(backendRoot, 'firebaseServiceAccount.json'),
     path.resolve(__dirname, 'firebaseServiceAccount.json'),
   ];
 
   for (const candidate of candidates) {
-    if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+    if (_isValidServiceAccountJsonFile(candidate)) {
       return candidate;
     }
   }
 
-  // Also auto-detect Firebase Console's default downloaded filename inside backend/config/
-  const configDir = path.resolve(backendRoot, 'config');
-  if (fs.existsSync(configDir)) {
-    const match = fs.readdirSync(configDir).find(
-      (f) => f.endsWith('.json') && /firebase|adminsdk|serviceAccount/i.test(f)
-    );
-    if (match) {
-      return path.join(configDir, match);
+  // Auto-detect any valid Firebase service_account .json inside config/ or backend/ dirs
+  const scanDirs = [path.resolve(backendRoot, 'config'), __dirname, backendRoot];
+  for (const dir of scanDirs) {
+    if (!fs.existsSync(dir)) continue;
+    const files = fs.readdirSync(dir).filter((f) => f.endsWith('.json'));
+    // Prefer standard Firebase names first, then any valid service_account JSON (e.g. chatpapp.json)
+    const prioritized = [
+      ...files.filter((f) => /firebase|adminsdk|serviceAccount/i.test(f)),
+      ...files.filter((f) => !/firebase|adminsdk|serviceAccount/i.test(f)),
+    ];
+    for (const file of prioritized) {
+      const fullPath = path.join(dir, file);
+      if (_isValidServiceAccountJsonFile(fullPath)) {
+        return fullPath;
+      }
     }
   }
 
@@ -60,41 +140,64 @@ const _findServiceAccountFile = () => {
 
 const initFirebase = () => {
   if (firebaseApp) return firebaseApp;
+  const { projectId, storageBucket } = _resolveClientProjectConfig();
+
   if (admin.apps && admin.apps.length > 0) {
     try {
       firebaseApp = admin.app();
     } catch (_) {
       firebaseApp = admin.apps[0];
     }
+    hasServiceAccount = Boolean(
+      hasServiceAccount ||
+        firebaseApp?.options?.credential ||
+        process.env.GOOGLE_APPLICATION_CREDENTIALS
+    );
+    activeServiceAccountProjectId =
+      activeServiceAccountProjectId || firebaseApp?.options?.projectId || null;
     return firebaseApp;
   }
 
   try {
     const envCreds = _loadServiceAccountFromEnv();
     const resolvedFile = envCreds ? null : _findServiceAccountFile();
+    const fileCreds = resolvedFile
+      ? _normalizeServiceAccount(JSON.parse(fs.readFileSync(resolvedFile, 'utf8')), projectId)
+      : null;
+    const activeCreds = envCreds || fileCreds;
 
-    if (envCreds) {
+    if (activeCreds) {
+      activeServiceAccountProjectId = activeCreds.project_id || projectId;
+      if (activeServiceAccountProjectId !== projectId) {
+        logger.warn(
+          `[Firebase Admin] Project mismatch: loaded key is "${activeServiceAccountProjectId}", while Flutter app uses "${projectId}". FCM push to "${projectId}" devices will fail SenderId check unless both match.`
+        );
+        // Keep dedicated projectId-matched verifier app so Google Sign-In tokens stay valid
+        try {
+          clientAuthApp =
+            admin.apps.find((a) => a && a.name === 'client-auth-verify') ||
+            admin.initializeApp({ projectId, storageBucket }, 'client-auth-verify');
+        } catch (_) {}
+      }
       firebaseApp = admin.initializeApp({
-        credential: admin.credential.cert(envCreds),
-        projectId: process.env.FIREBASE_PROJECT_ID || envCreds.project_id || 'chatiing-b9ee4',
+        credential: admin.credential.cert(activeCreds),
+        projectId: activeServiceAccountProjectId,
+        storageBucket: `${activeServiceAccountProjectId}.firebasestorage.app`,
       });
       hasServiceAccount = true;
-      logger.info('[Firebase Admin] Initialized with service account credentials from environment.');
-    } else if (resolvedFile) {
-      const serviceAccount = JSON.parse(fs.readFileSync(resolvedFile, 'utf8'));
-      firebaseApp = admin.initializeApp({
-        credential: admin.credential.cert(serviceAccount),
-        projectId: process.env.FIREBASE_PROJECT_ID || serviceAccount.project_id || 'chatiing-b9ee4',
-      });
-      hasServiceAccount = true;
-      logger.info(`[Firebase Admin] Initialized with service account file: ${resolvedFile}`);
+      logger.info(
+        envCreds
+          ? `[Firebase Admin] Initialized project "${activeServiceAccountProjectId}" with environment service account credentials.`
+          : `[Firebase Admin] Initialized project "${activeServiceAccountProjectId}" with service account file: ${resolvedFile}`
+      );
     } else {
       firebaseApp = admin.initializeApp({
-        projectId: process.env.FIREBASE_PROJECT_ID || 'chatiing-b9ee4',
+        projectId,
+        storageBucket,
       });
       hasServiceAccount = Boolean(process.env.GOOGLE_APPLICATION_CREDENTIALS);
       logger.warn(
-        `[Firebase Admin] Service account file not found; initialized with projectId="${process.env.FIREBASE_PROJECT_ID || 'chatiing-b9ee4'}" (ID token verification active, FCM multicast requires service account credentials).`
+        `[Firebase Admin] Service account key missing for projectId="${projectId}" (ID token verification active, FCM push requires downloading private key JSON from Firebase Console -> Project Settings -> Service Accounts).`
       );
     }
   } catch (error) {
@@ -112,7 +215,13 @@ const verifyFirebaseIdToken = async (idToken) => {
   if (!admin.apps || admin.apps.length === 0) {
     throw new Error('Firebase Admin is not initialized on the server.');
   }
-  return await admin.auth().verifyIdToken(idToken.trim());
+  const cleanToken = idToken.trim();
+  if (clientAuthApp) {
+    try {
+      return await clientAuthApp.auth().verifyIdToken(cleanToken);
+    } catch (_) {}
+  }
+  return await admin.auth().verifyIdToken(cleanToken);
 };
 
 const isFirebaseServiceAccountConfigured = () => {
@@ -120,10 +229,28 @@ const isFirebaseServiceAccountConfigured = () => {
   return hasServiceAccount;
 };
 
+const getFirebaseStatus = () => {
+  initFirebase();
+  const { projectId: clientProjectId } = _resolveClientProjectConfig();
+  return {
+    fcmConfigured: Boolean(hasServiceAccount),
+    serviceAccountProjectId: activeServiceAccountProjectId,
+    clientProjectId,
+    projectMismatch: Boolean(
+      hasServiceAccount &&
+        activeServiceAccountProjectId &&
+        clientProjectId &&
+        activeServiceAccountProjectId !== clientProjectId
+    ),
+  };
+};
+
 module.exports = {
   initFirebase,
   verifyFirebaseIdToken,
   isFirebaseServiceAccountConfigured,
+  getFirebaseStatus,
+  _resolveClientProjectConfig,
   _loadServiceAccountFromEnv,
   _findServiceAccountFile,
   admin,
