@@ -178,7 +178,7 @@ class FcmService {
         data: payloadData,
         android: {
           priority: isHighPriority ? 'high' : 'normal',
-          ...(isCallAlert ? { ttl: 90 * 1000 } : {}),
+          ...(isCallAlert ? { ttl: 180 * 1000 } : {}),
           ...(isCallAlert
             ? {}
             : {

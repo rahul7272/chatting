@@ -1,5 +1,8 @@
 const express = require('express');
 const router = express.Router();
+const firebaseConfigController = require('../controllers/firebaseConfig.controller');
+
+router.get('/firebase-config', firebaseConfigController.getPublicClientConfig);
 
 /**
  * VikasBuilds State 35: App Version & Mandatory Update Check Endpoint

@@ -2,7 +2,8 @@ const http = require('http');
 const app = require('./app');
 const env = require('./config/env');
 const connectDB = require('./config/db');
-const { initFirebase } = require('./config/firebase');
+const mongoose = require('mongoose');
+const { loadFirebaseConfigFromDb, initFirebase } = require('./config/firebase');
 const { initSocket } = require('./config/socket');
 const { setupSockets } = require('./sockets/socketHandler');
 
@@ -12,10 +13,22 @@ const server = http.createServer(app);
 const io = initSocket(server);
 setupSockets(io);
 
-// Start server after attempting DB connection
+// Auto-load Firebase config from MongoDB whenever database establishes connection
+mongoose.connection.on('connected', () => {
+  loadFirebaseConfigFromDb({ seedIfEmpty: true }).catch((err) => {
+    console.warn('[Firebase DB Sync Warning]:', err.message);
+  });
+});
+
+// Start server after connecting MongoDB and loading DB-stored Firebase config
 const startServer = async () => {
-  initFirebase();
   await connectDB();
+  try {
+    await loadFirebaseConfigFromDb({ seedIfEmpty: true });
+  } catch (fbErr) {
+    console.warn('[Firebase Startup Load Warning]:', fbErr.message);
+    initFirebase();
+  }
 
   server.listen(env.port, () => {
     console.log(`====================================================`);

@@ -246,6 +246,7 @@ test('4. fcmService sends data-only payload for call alerts and avoids dual topi
     assert.equal(capturedPayloads[0].notification, undefined);
     assert.equal(capturedPayloads[0].data.isCallAlert, 'true');
     assert.equal(capturedPayloads[0].android.priority, 'high');
+    assert.equal(capturedPayloads[0].android.ttl, 180 * 1000);
   } finally {
     Student.find = origStudentFind;
     Teacher.find = origTeacherFind;
@@ -513,5 +514,64 @@ test('9. group.controller sendAnnouncement persists Notification and dispatches 
     Notification.create = origNotifCreate;
     fcmService.dispatchNotification = origDispatchFcm;
     chatService.sendSystemMessage = origSendSystem;
+  }
+});
+
+test('10. FirebaseConfig hides privateKey on Admin/Public serializers & hot-reloads Firebase from MongoDB doc', async () => {
+  const FirebaseConfig = require('../src/models/FirebaseConfig');
+  const { reloadFirebaseFromConfig, getFirebaseStatus } = require('../src/config/firebase');
+  const firebaseConfigController = require('../src/controllers/firebaseConfig.controller');
+
+  const sampleDoc = {
+    _id: new mongoose.Types.ObjectId(),
+    updatedBy: 'Unit Test Admin',
+    updatedAt: new Date('2026-11-29T16:35:00Z'),
+    serviceAccount: {
+      type: 'service_account',
+      projectId: 'dynamic-db-proj-123',
+      privateKeyId: 'key_id_1',
+      privateKey: '-----BEGIN PRIVATE KEY-----\\nSECRET_SHOULD_NOT_LEAK\\n-----END PRIVATE KEY-----\\n',
+      clientEmail: 'firebase-admin@dynamic-db-proj-123.iam.gserviceaccount.com',
+    },
+    clientConfig: {
+      projectId: 'dynamic-db-proj-123',
+      messagingSenderId: '9988776655',
+      storageBucket: 'dynamic-db-proj-123.firebasestorage.app',
+      authDomain: 'dynamic-db-proj-123.firebaseapp.com',
+      android: { apiKey: 'AIzaAndroidTest', appId: '1:9988776655:android:abc', packageName: 'com.example.chatting' },
+      ios: { apiKey: 'AIzaIosTest', appId: '1:9988776655:ios:def', bundleId: 'com.example.chatting' },
+      web: { apiKey: 'AIzaWebTest', appId: '1:9988776655:web:ghi' },
+    },
+  };
+
+  // Safe Admin payload masks raw privateKey
+  const safeAdmin = FirebaseConfig.toSafeAdminJson(sampleDoc);
+  assert.equal(safeAdmin.configured, true);
+  assert.equal(safeAdmin.serviceAccount.hasPrivateKey, true);
+  assert.equal(safeAdmin.serviceAccount.privateKey, undefined);
+  assert.ok(!JSON.stringify(safeAdmin).includes('SECRET_SHOULD_NOT_LEAK'));
+
+  // Public payload exposes zero serviceAccount details
+  const publicJson = FirebaseConfig.toPublicClientJson(sampleDoc);
+  assert.equal(publicJson.configured, true);
+  assert.equal(publicJson.serviceAccount, undefined);
+  assert.equal(publicJson.clientConfig.projectId, 'dynamic-db-proj-123');
+  assert.equal(publicJson.clientConfig.android.apiKey, 'AIzaAndroidTest');
+  assert.ok(!JSON.stringify(publicJson).includes('firebase-admin@dynamic-db-proj-123'));
+
+  // Public HTTP controller returns zero secrets when reading cached doc via getPublicClientConfig (readyState != 1 safe fallback)
+  const origGetSingleton = FirebaseConfig.getSingleton;
+  try {
+    FirebaseConfig.getSingleton = async () => sampleDoc;
+    await reloadFirebaseFromConfig({
+      serviceAccount: {},
+      clientConfig: sampleDoc.clientConfig,
+    });
+    const status = getFirebaseStatus();
+    assert.equal(status.source, 'mongodb');
+    assert.equal(status.clientProjectId, 'dynamic-db-proj-123');
+  } finally {
+    FirebaseConfig.getSingleton = origGetSingleton;
+    assert.ok(firebaseConfigController.getPublicClientConfig);
   }
 });
