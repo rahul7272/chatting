@@ -129,6 +129,7 @@ class FcmService {
         click_action: 'FLUTTER_NOTIFICATION_CLICK',
         isCallAlert: isCallAlert ? 'true' : 'false',
         alertWindow: (metadata?.alertWindow || '').toString(),
+        occurrenceDateKey: (metadata?.occurrenceDateKey || '').toString(),
         timeoutSeconds: String(metadata?.timeoutSeconds || 45),
         sentAt: sentAt ? new Date(sentAt).toISOString() : new Date().toISOString(),
         ...(resolvedGroupId ? { groupId: resolvedGroupId, classId: resolvedGroupId } : {}),

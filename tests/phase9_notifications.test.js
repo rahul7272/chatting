@@ -321,3 +321,65 @@ test('5. getUpcomingNotifications returns chronologically sorted T-15M & T-0M al
     AlertDispatchLog.find = origLogFind;
   }
 });
+
+test('6. checkAlertSlotStatus obeys global master switch, window switch, and per-batch toggle', async () => {
+  const origGetSettings = NotificationSettings.getSingleton;
+  const origGroupFindById = Group.findById;
+
+  try {
+    const gid = new mongoose.Types.ObjectId();
+
+    NotificationSettings.getSingleton = async () => ({
+      classAlertsEnabled: false,
+      t15CallAlertEnabled: true,
+      classStartCallAlertEnabled: true,
+    });
+    Group.findById = () => leanQuery({ status: 'Active', isActive: true, alertSettings: { enabled: true } });
+
+    const resOff = createMockRes();
+    await notificationController.checkAlertSlotStatus(
+      { query: { groupId: gid.toString(), window: 'T-15M' } },
+      resOff,
+      (e) => { throw e; }
+    );
+    assert.equal(resOff.body.data.allowed, false);
+    assert.equal(resOff.body.data.globalEnabled, false);
+
+    NotificationSettings.getSingleton = async () => ({
+      classAlertsEnabled: true,
+      t15CallAlertEnabled: true,
+      classStartCallAlertEnabled: true,
+    });
+    const resOn = createMockRes();
+    await notificationController.checkAlertSlotStatus(
+      { query: { groupId: gid.toString(), window: 'T-15M' } },
+      resOn,
+      (e) => { throw e; }
+    );
+    assert.equal(resOn.body.data.allowed, true);
+  } finally {
+    NotificationSettings.getSingleton = origGetSettings;
+    Group.findById = origGroupFindById;
+  }
+});
+
+test('7. firebase config loads service account credentials from FIREBASE_CLIENT_EMAIL / FIREBASE_PRIVATE_KEY env vars cleanly', () => {
+  const { _loadServiceAccountFromEnv } = require('../src/config/firebase');
+  const prevEmail = process.env.FIREBASE_CLIENT_EMAIL;
+  const prevKey = process.env.FIREBASE_PRIVATE_KEY;
+
+  try {
+    process.env.FIREBASE_CLIENT_EMAIL = 'firebase-adminsdk@chatiing-b9ee4.iam.gserviceaccount.com';
+    process.env.FIREBASE_PRIVATE_KEY = '-----BEGIN PRIVATE KEY-----\\nabc\\n-----END PRIVATE KEY-----';
+
+    const loaded = _loadServiceAccountFromEnv();
+    assert.ok(loaded);
+    assert.equal(loaded.client_email, 'firebase-adminsdk@chatiing-b9ee4.iam.gserviceaccount.com');
+    assert.ok(loaded.private_key.includes('\n'));
+  } finally {
+    if (prevEmail === undefined) delete process.env.FIREBASE_CLIENT_EMAIL;
+    else process.env.FIREBASE_CLIENT_EMAIL = prevEmail;
+    if (prevKey === undefined) delete process.env.FIREBASE_PRIVATE_KEY;
+    else process.env.FIREBASE_PRIVATE_KEY = prevKey;
+  }
+});

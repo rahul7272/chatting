@@ -1070,6 +1070,62 @@ const updateNotificationSettings = async (req, res, next) => {
 };
 
 /**
+ * Lightweight online verification used by closed-app local exact alarms
+ * before ringing so Admin ON/OFF toggles are respected in real time.
+ * GET /api/v1/notifications/check-slot?groupId=...&window=T-15M|T-0M
+ */
+const checkAlertSlotStatus = async (req, res, next) => {
+  try {
+    const { groupId, window: alertWindow = 'T-0M' } = req.query;
+    const settings = await NotificationSettings.getSingleton();
+
+    const globalEnabled = Boolean(settings.classAlertsEnabled);
+    const normWindow = String(alertWindow).toUpperCase();
+    const globalWindowEnabled =
+      normWindow === 'T-15M'
+        ? settings.t15CallAlertEnabled !== false
+        : normWindow === 'T-5M'
+          ? settings.legacyT5AlertEnabled === true
+          : settings.classStartCallAlertEnabled !== false;
+
+    let batchEnabled = true;
+    let batchWindowEnabled = true;
+    let batchActive = true;
+
+    if (groupId && mongoose.Types.ObjectId.isValid(groupId)) {
+      const group = await Group.findById(groupId)
+        .select('status isActive alertSettings')
+        .lean();
+      if (!group || group.status !== 'Active' || group.isActive === false) {
+        batchActive = false;
+      } else {
+        const cfg = group.alertSettings || {};
+        batchEnabled = cfg.enabled !== false;
+        batchWindowEnabled =
+          normWindow === 'T-15M'
+            ? cfg.t15Enabled !== false
+            : normWindow === 'T-5M'
+              ? cfg.t5Enabled === true
+              : cfg.onStartEnabled !== false;
+      }
+    }
+
+    const windowEnabled = globalWindowEnabled && batchWindowEnabled;
+    const allowed = Boolean(globalEnabled && batchActive && batchEnabled && windowEnabled);
+
+    return successResponse(res, {
+      allowed,
+      globalEnabled,
+      batchActive,
+      batchEnabled,
+      windowEnabled,
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
+/**
  * Upcoming notification queue & details across all active batches
  * GET /api/v1/notifications/upcoming
  */
@@ -1382,6 +1438,7 @@ module.exports = {
   getNotificationSettings,
   updateNotificationSettings,
   getUpcomingNotifications,
+  checkAlertSlotStatus,
   getBatchesForNotifications,
   getAudienceDirectory,
   seedDummyNotifications,

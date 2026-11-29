@@ -20,6 +20,7 @@ router.post('/seed-dummy', authenticate, notificationController.seedDummyNotific
 router.get('/settings', authenticate, notificationController.getNotificationSettings);
 router.put('/settings', authenticate, notificationController.updateNotificationSettings);
 router.get('/upcoming', authenticate, notificationController.getUpcomingNotifications);
+router.get('/check-slot', notificationController.checkAlertSlotStatus);
 router.post('/trigger-class-alerts', authenticate, notificationController.triggerClassAlerts);
 router.post('/test-alert/:groupId', authenticate, notificationController.triggerTestAlert);
 router.put('/batch-alerts/:groupId', authenticate, notificationController.updateBatchAlertTemplates);

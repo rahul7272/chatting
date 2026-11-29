@@ -2,6 +2,8 @@ node_modules/
 .env
 logs/
 uploads/
+config/firebaseServiceAccount.json
+config/*firebase-adminsdk*.json
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
