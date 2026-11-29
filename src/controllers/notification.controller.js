@@ -12,6 +12,7 @@ const statusCodes = require('../constants/statusCodes');
 const { broadcast, broadcastToUsers } = require('../config/socket');
 const socketEvents = require('../constants/socketEvents');
 const fcmService = require('../services/fcm.service');
+const { isFirebaseServiceAccountConfigured } = require('../config/firebase');
 const {
   parseTimeToMinutes,
   resolveValidTimeZone,
@@ -894,7 +895,7 @@ const triggerTestAlert = async (req, res, next) => {
 
     return successResponse(
       res,
-      { notification },
+      { notification, fcmConfigured: isFirebaseServiceAccountConfigured() },
       labelMap[windowKey] || `Alert dispatched to ${group.title}.`
     );
   } catch (err) {
@@ -1204,6 +1205,7 @@ const getUpcomingNotifications = async (req, res, next) => {
 
     return successResponse(res, {
       serverTimeIso: now.toISOString(),
+      fcmConfigured: isFirebaseServiceAccountConfigured(),
       settings,
       summary: {
         totalBatches: groups.length,

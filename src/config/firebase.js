@@ -9,7 +9,11 @@ let hasServiceAccount = false;
 const initFirebase = () => {
   if (firebaseApp) return firebaseApp;
   if (admin.apps && admin.apps.length > 0) {
-    firebaseApp = admin.app();
+    try {
+      firebaseApp = admin.app();
+    } catch (_) {
+      firebaseApp = admin.apps[0];
+    }
     return firebaseApp;
   }
 

@@ -208,10 +208,8 @@ test('4. fcmService sends data-only payload for call alerts and avoids dual topi
   const origTeacherFind = Teacher.find;
   const origGroupFind = Group.find;
   const origUserFind = User.find;
+  const origIsMessagingReady = fcmService._isMessagingReady;
   const origSendChunks = fcmService._sendMulticastInChunks;
-
-  const { admin } = require('../src/config/firebase');
-  const origAdminAppsDescriptor = Object.getOwnPropertyDescriptor(admin, 'apps');
 
   const capturedPayloads = [];
   const capturedTokens = [];
@@ -223,7 +221,7 @@ test('4. fcmService sends data-only payload for call alerts and avoids dual topi
     Teacher.find = () => leanQuery([{ fcmTokens: ['token_xyz_1234567890'] }]);
     User.find = () => leanQuery([]);
 
-    Object.defineProperty(admin, 'apps', { value: [{}], configurable: true });
+    fcmService._isMessagingReady = () => true;
     fcmService._sendMulticastInChunks = async (tokens, payload) => {
       capturedTokens.push(tokens);
       capturedPayloads.push(payload);
@@ -253,10 +251,8 @@ test('4. fcmService sends data-only payload for call alerts and avoids dual topi
     Teacher.find = origTeacherFind;
     Group.find = origGroupFind;
     User.find = origUserFind;
+    fcmService._isMessagingReady = origIsMessagingReady;
     fcmService._sendMulticastInChunks = origSendChunks;
-    if (origAdminAppsDescriptor) {
-      Object.defineProperty(admin, 'apps', origAdminAppsDescriptor);
-    }
   }
 });
 

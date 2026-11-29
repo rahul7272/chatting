@@ -1,4 +1,4 @@
-const { initFirebase, admin } = require('../config/firebase');
+const { initFirebase, isFirebaseServiceAccountConfigured, admin } = require('../config/firebase');
 const logger = require('../utils/logger');
 const User = require('../models/User');
 const Student = require('../models/Student');
@@ -7,6 +7,13 @@ const Admin = require('../models/Admin');
 const Group = require('../models/Group');
 
 class FcmService {
+  _isMessagingReady() {
+    initFirebase();
+    return Boolean(
+      isFirebaseServiceAccountConfigured() ||
+        (admin.apps && admin.apps.length > 0 && admin.apps[0]?.options?.credential)
+    );
+  }
   /**
    * Prune dead or unregistered FCM tokens reported by Firebase responses
    */
@@ -256,11 +263,13 @@ class FcmService {
 
       // Deliver via deduplicated token multicast (never ALSO send topic push to avoid 2x duplicates)
       if (tokens.length > 0) {
-        if (admin.apps && admin.apps.length > 0) {
+        if (this._isMessagingReady()) {
           const sentCount = await this._sendMulticastInChunks(tokens, messagePayload);
           logger.info(`[FCM Multicast] Sent ${type} to ${sentCount} of ${tokens.length} device(s).`);
         } else {
-          logger.info(`[FCM Simulated] Multicast ${type} -> ${tokens.length} device(s): "${title}"`);
+          logger.warn(
+            `[FCM Warning] Skipped push for ${type} (${tokens.length} registered device(s)): Firebase Service Account credentials missing on server.`
+          );
         }
         return;
       }
@@ -274,14 +283,14 @@ class FcmService {
               ? 'teachers'
               : 'all';
         try {
-          if (admin.apps && admin.apps.length > 0) {
+          if (this._isMessagingReady()) {
             await admin.messaging().send({
               ...messagePayload,
               topic: fallbackTopic,
             });
             logger.info(`[FCM] Fallback topic push dispatched to topic: ${fallbackTopic}`);
           } else {
-            logger.info(`[FCM Simulated] Fallback topic push: ${fallbackTopic} - "${title}"`);
+            logger.warn(`[FCM Warning] Topic fallback skipped (no service account): ${fallbackTopic} - "${title}"`);
           }
         } catch (topicErr) {
           logger.warn(`[FCM Topic Warning] Could not send to topic ${fallbackTopic}: ${topicErr.message}`);
