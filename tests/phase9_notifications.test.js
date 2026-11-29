@@ -363,7 +363,7 @@ test('6. checkAlertSlotStatus obeys global master switch, window switch, and per
   }
 });
 
-test('7. firebase config resolves client project metadata, detects service account file, and reports mismatch status', () => {
+test('7. firebase config resolves chatpapp-58755 project metadata, detects chatpapp.json, and confirms zero project mismatch', () => {
   const { _loadServiceAccountFromEnv, _resolveClientProjectConfig, _findServiceAccountFile, getFirebaseStatus } = require('../src/config/firebase');
   const prevEmail = process.env.FIREBASE_CLIENT_EMAIL;
   const prevKey = process.env.FIREBASE_PRIVATE_KEY;
@@ -371,40 +371,41 @@ test('7. firebase config resolves client project metadata, detects service accou
 
   try {
     const projectCfg = _resolveClientProjectConfig();
-    assert.equal(projectCfg.projectId, 'chatiing-b9ee4');
-    assert.equal(projectCfg.storageBucket, 'chatiing-b9ee4.firebasestorage.app');
+    assert.equal(projectCfg.projectId, 'chatpapp-58755');
+    assert.equal(projectCfg.storageBucket, 'chatpapp-58755.firebasestorage.app');
 
     const detectedFile = _findServiceAccountFile();
     const status = getFirebaseStatus();
-    assert.equal(status.clientProjectId, 'chatiing-b9ee4');
-    assert.equal(typeof status.projectMismatch, 'boolean');
+    assert.equal(status.clientProjectId, 'chatpapp-58755');
     if (detectedFile) {
       assert.ok(detectedFile.endsWith('.json'));
       assert.equal(status.fcmConfigured, true);
+      assert.equal(status.serviceAccountProjectId, 'chatpapp-58755');
+      assert.equal(status.projectMismatch, false);
     }
 
     // Case A: FIREBASE_CLIENT_EMAIL + quoted FIREBASE_PRIVATE_KEY
-    process.env.FIREBASE_CLIENT_EMAIL = 'firebase-adminsdk@chatiing-b9ee4.iam.gserviceaccount.com';
+    process.env.FIREBASE_CLIENT_EMAIL = 'firebase-adminsdk-fbsvc@chatpapp-58755.iam.gserviceaccount.com';
     process.env.FIREBASE_PRIVATE_KEY = '"-----BEGIN PRIVATE KEY-----\\nabc\\n-----END PRIVATE KEY-----"';
 
     const loadedEnv = _loadServiceAccountFromEnv();
     assert.ok(loadedEnv);
-    assert.equal(loadedEnv.client_email, 'firebase-adminsdk@chatiing-b9ee4.iam.gserviceaccount.com');
+    assert.equal(loadedEnv.client_email, 'firebase-adminsdk-fbsvc@chatpapp-58755.iam.gserviceaccount.com');
     assert.ok(loadedEnv.private_key.startsWith('-----BEGIN PRIVATE KEY-----'));
     assert.ok(loadedEnv.private_key.includes('\n'));
 
     // Case B: FIREBASE_SERVICE_ACCOUNT_BASE64 (takes priority for Hostinger / container envs)
     const sampleJson = JSON.stringify({
       type: 'service_account',
-      project_id: 'chatiing-b9ee4',
-      client_email: 'b64-adminsdk@chatiing-b9ee4.iam.gserviceaccount.com',
+      project_id: 'chatpapp-58755',
+      client_email: 'b64-adminsdk@chatpapp-58755.iam.gserviceaccount.com',
       private_key: '-----BEGIN PRIVATE KEY-----\\nxyz\\n-----END PRIVATE KEY-----\\n',
     });
     process.env.FIREBASE_SERVICE_ACCOUNT_BASE64 = Buffer.from(sampleJson, 'utf8').toString('base64');
 
     const loadedB64 = _loadServiceAccountFromEnv();
     assert.ok(loadedB64);
-    assert.equal(loadedB64.client_email, 'b64-adminsdk@chatiing-b9ee4.iam.gserviceaccount.com');
+    assert.equal(loadedB64.client_email, 'b64-adminsdk@chatpapp-58755.iam.gserviceaccount.com');
     assert.ok(loadedB64.private_key.includes('\n'));
   } finally {
     if (prevEmail === undefined) delete process.env.FIREBASE_CLIENT_EMAIL;
@@ -421,17 +422,17 @@ test('8. fcmService skips messaging in sendAttendanceNotification & sendSinglePu
   const origUserFindById = User.findById;
   const origTeacherFindById = Teacher.findById;
   const origIsMessagingReady = fcmService._isMessagingReady;
-  const origSendChunks = fcmService._sendMulticastInChunks;
+  const origSendDetailed = fcmService._sendMulticastDetailed;
 
-  let chunksCalled = false;
+  let sendCalled = false;
   try {
     Student.findById = () => leanQuery({ fcmTokens: ['token_student_1234567890'] });
     User.findById = () => leanQuery(null);
     Teacher.findById = () => leanQuery(null);
     fcmService._isMessagingReady = () => false;
-    fcmService._sendMulticastInChunks = async () => {
-      chunksCalled = true;
-      return 1;
+    fcmService._sendMulticastDetailed = async () => {
+      sendCalled = true;
+      return { totalSent: 1, mismatchCount: 0 };
     };
 
     await fcmService.sendAttendanceNotification({
@@ -447,15 +448,15 @@ test('8. fcmService skips messaging in sendAttendanceNotification & sendSinglePu
       body: 'Body',
     });
 
-    assert.equal(chunksCalled, false);
+    assert.equal(sendCalled, false);
     assert.equal(singleRes.simulated, true);
-    assert.equal(singleRes.fcmConfigured, false);
+    assert.equal(singleRes.mismatchCount, 0);
   } finally {
     Student.findById = origStudentFindById;
     User.findById = origUserFindById;
     Teacher.findById = origTeacherFindById;
     fcmService._isMessagingReady = origIsMessagingReady;
-    fcmService._sendMulticastInChunks = origSendChunks;
+    fcmService._sendMulticastDetailed = origSendDetailed;
   }
 });
 

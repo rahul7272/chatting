@@ -1022,7 +1022,7 @@ const toggleBatchAlerts = async (req, res, next) => {
 const getNotificationSettings = async (req, res, next) => {
   try {
     const settings = await NotificationSettings.getSingleton();
-    return successResponse(res, { settings });
+    return successResponse(res, { settings, firebaseStatus: getFirebaseStatus() });
   } catch (err) {
     next(err);
   }
@@ -1398,7 +1398,12 @@ const sendSinglePush = async (req, res, next) => {
   try {
     const { token, userId, title = 'Academy Alert', body = 'Push notification test from backend', data = {} } = req.body;
     const result = await fcmService.sendSinglePush({ token, userId, title, body, data });
-    return successResponse(res, result, 'Push notification dispatched via FCM.');
+    const message = result.mismatchCount > 0
+      ? 'FCM SenderId mismatch: backend key project differs from mobile app project.'
+      : result.simulated
+        ? (result.totalTokens === 0 ? 'No registered device tokens found.' : 'FCM credentials not configured on server.')
+        : 'Push notification dispatched via FCM.';
+    return successResponse(res, result, message);
   } catch (err) {
     next(err);
   }

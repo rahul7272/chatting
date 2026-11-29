@@ -1,4 +1,4 @@
-const { initFirebase, isFirebaseServiceAccountConfigured, admin } = require('../config/firebase');
+const { initFirebase, isFirebaseServiceAccountConfigured, getFirebaseStatus, admin } = require('../config/firebase');
 const logger = require('../utils/logger');
 const User = require('../models/User');
 const Student = require('../models/Student');
@@ -18,15 +18,22 @@ class FcmService {
    * Prune dead or unregistered FCM tokens reported by Firebase responses
    */
   async _cleanupInvalidTokens(tokens = [], responses = []) {
-    if (!Array.isArray(tokens) || !Array.isArray(responses) || responses.length === 0) return;
+    if (!Array.isArray(tokens) || !Array.isArray(responses) || responses.length === 0) {
+      return { mismatchCount: 0, deadCount: 0 };
+    }
 
     const deadTokens = [];
-    let hasMismatchError = false;
+    let mismatchCount = 0;
+    const isProjectAligned = !getFirebaseStatus().projectMismatch;
     responses.forEach((resp, idx) => {
       if (!resp || resp.success) return;
       const code = resp.error?.code || '';
       if (code === 'messaging/mismatched-credential') {
-        hasMismatchError = true;
+        mismatchCount += 1;
+        // If backend and mobile project align, prune stale tokens left from an older Firebase project
+        if (isProjectAligned && tokens[idx]) {
+          deadTokens.push(tokens[idx]);
+        }
       } else if (
         code === 'messaging/registration-token-not-registered' ||
         code === 'messaging/invalid-registration-token'
@@ -35,13 +42,15 @@ class FcmService {
       }
     });
 
-    if (hasMismatchError) {
+    if (mismatchCount > 0) {
       logger.warn(
-        '[FCM Error] SenderId mismatch (messaging/mismatched-credential): Firebase service account project does not match the mobile app google-services.json / firebase_options.dart project.'
+        `[FCM Error] SenderId mismatch (messaging/mismatched-credential on ${mismatchCount} token(s)): Firebase service account project does not match the mobile app google-services.json / firebase_options.dart project.`
       );
     }
 
-    if (deadTokens.length === 0) return;
+    if (deadTokens.length === 0) {
+      return { mismatchCount, deadCount: 0 };
+    }
     await Promise.all([
       User.updateMany({ fcmTokens: { $in: deadTokens } }, { $pull: { fcmTokens: { $in: deadTokens } } }).catch(() => {}),
       Student.updateMany({ fcmTokens: { $in: deadTokens } }, { $pull: { fcmTokens: { $in: deadTokens } } }).catch(() => {}),
@@ -49,14 +58,16 @@ class FcmService {
       Admin.updateMany({ fcmTokens: { $in: deadTokens } }, { $pull: { fcmTokens: { $in: deadTokens } } }).catch(() => {}),
     ]);
     logger.info(`[FCM] Cleaned up ${deadTokens.length} stale registration token(s).`);
+    return { mismatchCount, deadCount: deadTokens.length };
   }
 
   /**
    * Send multicast FCM message safely in chunks of 500 and prune dead tokens
    */
-  async _sendMulticastInChunks(tokens, messagePayload) {
+  async _sendMulticastDetailed(tokens, messagePayload) {
     const CHUNK_SIZE = 500;
     let totalSent = 0;
+    let mismatchCount = 0;
 
     for (let i = 0; i < tokens.length; i += CHUNK_SIZE) {
       const chunk = tokens.slice(i, i + CHUNK_SIZE);
@@ -66,12 +77,18 @@ class FcmService {
           ...messagePayload,
         });
         totalSent += response.successCount || 0;
-        await this._cleanupInvalidTokens(chunk, response.responses || []);
+        const stats = await this._cleanupInvalidTokens(chunk, response.responses || []);
+        mismatchCount += stats?.mismatchCount || 0;
       } catch (multicastErr) {
         logger.warn(`[FCM Multicast Warning]: ${multicastErr.message}`);
       }
     }
 
+    return { totalSent, mismatchCount };
+  }
+
+  async _sendMulticastInChunks(tokens, messagePayload) {
+    const { totalSent } = await this._sendMulticastDetailed(tokens, messagePayload);
     return totalSent;
   }
 
@@ -615,16 +632,25 @@ class FcmService {
       },
     };
 
+    const firebaseStatus = getFirebaseStatus();
     if (tokens.length > 0 && this._isMessagingReady()) {
-      const sentCount = await this._sendMulticastInChunks(tokens, messagePayload);
-      return { success: true, sentCount, totalTokens: tokens.length };
+      const { totalSent: sentCount, mismatchCount } = await this._sendMulticastDetailed(tokens, messagePayload);
+      return {
+        success: sentCount > 0,
+        sentCount,
+        mismatchCount,
+        totalTokens: tokens.length,
+        firebaseStatus,
+      };
     } else {
       logger.info(`[FCM Single Push Simulated] "${title}": "${body}"`);
       return {
-        success: true,
+        success: false,
         simulated: true,
-        fcmConfigured: this._isMessagingReady(),
+        fcmConfigured: firebaseStatus.fcmConfigured,
+        mismatchCount: 0,
         totalTokens: tokens.length,
+        firebaseStatus,
       };
     }
   }

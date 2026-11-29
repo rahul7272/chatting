@@ -13,7 +13,7 @@ let activeServiceAccountProjectId = null;
  * falling back to the project configured in lib/firebase_options.dart.
  */
 const _resolveClientProjectConfig = () => {
-  const defaultProjectId = (process.env.FIREBASE_PROJECT_ID || '').trim() || 'chatiing-b9ee4';
+  const defaultProjectId = (process.env.FIREBASE_PROJECT_ID || '').trim() || 'chatpapp-58755';
   const defaultBucket = `${defaultProjectId}.firebasestorage.app`;
 
   try {
@@ -22,7 +22,7 @@ const _resolveClientProjectConfig = () => {
       const parsed = JSON.parse(fs.readFileSync(firebaseJsonPath, 'utf8'));
       const dartProject = parsed?.flutter?.platforms?.dart?.['lib/firebase_options.dart']?.projectId;
       const androidProject = parsed?.flutter?.platforms?.android?.default?.projectId;
-      const projectId = (process.env.FIREBASE_PROJECT_ID || dartProject || androidProject || 'chatiing-b9ee4').trim();
+      const projectId = (process.env.FIREBASE_PROJECT_ID || dartProject || androidProject || 'chatpapp-58755').trim();
       return {
         projectId,
         storageBucket: `${projectId}.firebasestorage.app`,
@@ -46,7 +46,7 @@ const _normalizeServiceAccount = (parsed, fallbackProjectId) => {
   if (!parsed.client_email || !parsed.private_key) return null;
   return {
     ...parsed,
-    project_id: (parsed.project_id || fallbackProjectId || 'chatiing-b9ee4').trim(),
+    project_id: (parsed.project_id || fallbackProjectId || 'chatpapp-58755').trim(),
     client_email: String(parsed.client_email).trim(),
     private_key: _normalizePrivateKey(parsed.private_key),
   };
@@ -83,26 +83,25 @@ const _loadServiceAccountFromEnv = () => {
   return null;
 };
 
-const _isValidServiceAccountJsonFile = (filePath) => {
+const _readValidServiceAccountMeta = (filePath) => {
   try {
-    if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) return false;
+    if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) return null;
     const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-    return Boolean(
-      parsed &&
-        parsed.type === 'service_account' &&
-        parsed.client_email &&
-        parsed.private_key
-    );
+    if (parsed && parsed.type === 'service_account' && parsed.client_email && parsed.private_key) {
+      return { path: filePath, projectId: (parsed.project_id || '').trim() };
+    }
+    return null;
   } catch (_) {
-    return false;
+    return null;
   }
 };
 
-const _findServiceAccountFile = () => {
+const _findServiceAccountFile = (preferredProjectId = null) => {
+  const targetProjectId = (preferredProjectId || _resolveClientProjectConfig().projectId || '').trim();
   const backendRoot = path.resolve(__dirname, '../..');
   const configured = process.env.FIREBASE_SERVICE_ACCOUNT_KEY || './config/firebaseServiceAccount.json';
 
-  const candidates = [
+  const orderedCandidates = [
     path.resolve(process.cwd(), configured),
     path.resolve(backendRoot, configured),
     path.resolve(backendRoot, 'config/firebaseServiceAccount.json'),
@@ -111,31 +110,35 @@ const _findServiceAccountFile = () => {
     path.resolve(__dirname, 'firebaseServiceAccount.json'),
   ];
 
-  for (const candidate of candidates) {
-    if (_isValidServiceAccountJsonFile(candidate)) {
-      return candidate;
-    }
-  }
-
-  // Auto-detect any valid Firebase service_account .json inside config/ or backend/ dirs
+  // Include all valid JSONs in config/ & backend dirs, preferring standard names
   const scanDirs = [path.resolve(backendRoot, 'config'), __dirname, backendRoot];
   for (const dir of scanDirs) {
     if (!fs.existsSync(dir)) continue;
     const files = fs.readdirSync(dir).filter((f) => f.endsWith('.json'));
-    // Prefer standard Firebase names first, then any valid service_account JSON (e.g. chatpapp.json)
     const prioritized = [
       ...files.filter((f) => /firebase|adminsdk|serviceAccount/i.test(f)),
       ...files.filter((f) => !/firebase|adminsdk|serviceAccount/i.test(f)),
     ];
     for (const file of prioritized) {
-      const fullPath = path.join(dir, file);
-      if (_isValidServiceAccountJsonFile(fullPath)) {
-        return fullPath;
-      }
+      orderedCandidates.push(path.join(dir, file));
     }
   }
 
-  return null;
+  const seen = new Set();
+  const validMetas = [];
+  for (const candidate of orderedCandidates) {
+    if (seen.has(candidate)) continue;
+    seen.add(candidate);
+    const meta = _readValidServiceAccountMeta(candidate);
+    if (meta) {
+      if (targetProjectId && meta.projectId === targetProjectId) {
+        return meta.path; // Strictly prioritize key matching app projectId
+      }
+      validMetas.push(meta);
+    }
+  }
+
+  return validMetas.length > 0 ? validMetas[0].path : null;
 };
 
 const initFirebase = () => {
