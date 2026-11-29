@@ -16,10 +16,14 @@ router.get('/audience-directory', authenticate, notificationController.getAudien
 // Seed realistic dummy notices
 router.post('/seed-dummy', authenticate, notificationController.seedDummyNotifications);
 
-// Class alerts automated, template editing & test triggers
+// Class alerts automated, ON/OFF controls, upcoming schedule, template editing & test triggers
+router.get('/settings', authenticate, notificationController.getNotificationSettings);
+router.put('/settings', authenticate, notificationController.updateNotificationSettings);
+router.get('/upcoming', authenticate, notificationController.getUpcomingNotifications);
 router.post('/trigger-class-alerts', authenticate, notificationController.triggerClassAlerts);
 router.post('/test-alert/:groupId', authenticate, notificationController.triggerTestAlert);
 router.put('/batch-alerts/:groupId', authenticate, notificationController.updateBatchAlertTemplates);
+router.patch('/batch-alerts/:groupId/toggle', authenticate, notificationController.toggleBatchAlerts);
 
 // User-specific notifications (Students / Teachers)
 router.get('/my', authenticate, notificationController.getMyNotifications);

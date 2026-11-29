@@ -1,0 +1,327 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const mongoose = require('mongoose');
+
+const AlertDispatchLog = require('../src/models/AlertDispatchLog');
+const NotificationSettings = require('../src/models/NotificationSettings');
+const Notification = require('../src/models/Notification');
+const Group = require('../src/models/Group');
+const Student = require('../src/models/Student');
+const Teacher = require('../src/models/Teacher');
+const User = require('../src/models/User');
+const fcmService = require('../src/services/fcm.service');
+const notificationController = require('../src/controllers/notification.controller');
+const {
+  parseTimeToMinutes,
+  getZonedDateParts,
+  computeNextClassOccurrence,
+} = require('../src/utils/classScheduleTime');
+
+const createMockRes = () => ({
+  statusCode: 200,
+  body: null,
+  status(code) {
+    this.statusCode = code;
+    return this;
+  },
+  json(payload) {
+    this.body = payload;
+    return this;
+  },
+});
+
+const leanQuery = (val) => ({
+  select() {
+    return this;
+  },
+  sort() {
+    return this;
+  },
+  limit() {
+    return this;
+  },
+  lean() {
+    return Promise.resolve(val);
+  },
+  then(resolve, reject) {
+    return Promise.resolve(val).then(resolve, reject);
+  },
+});
+
+test('1. AlertDispatchLog enforces unique { groupId, occurrenceDateKey, alertWindow } index & Notification enum supports call alerts', () => {
+  const indexes = AlertDispatchLog.schema.indexes();
+  const dedupIdx = indexes.find(
+    ([fields]) =>
+      fields.groupId === 1 &&
+      fields.occurrenceDateKey === 1 &&
+      fields.alertWindow === 1
+  );
+  assert.ok(dedupIdx, 'Expected compound unique dedup index');
+  assert.equal(dedupIdx[1].unique, true);
+
+  const enumValues = Notification.schema.path('type').enumValues;
+  assert.ok(enumValues.includes('CLASS_CALL_15M'));
+  assert.ok(enumValues.includes('CLASS_CALL_START'));
+});
+
+test('2. classScheduleTime computes Asia/Kolkata zoned parts and T-15m / T-0m trigger windows accurately', () => {
+  assert.equal(parseTimeToMinutes('05:00 PM'), 17 * 60);
+  assert.equal(parseTimeToMinutes('05:00 PM - 06:00 PM'), 17 * 60);
+
+  // 2026-11-29T11:15:00.000Z === 2026-11-29 16:45:00 Asia/Kolkata (Sunday = dayIndex 0)
+  const utcNow = new Date('2026-11-29T11:15:00.000Z');
+  const ist = getZonedDateParts(utcNow, 'Asia/Kolkata');
+  assert.equal(ist.dateKey, '2026-11-29');
+  assert.equal(ist.hour, 16);
+  assert.equal(ist.minute, 45);
+  assert.equal(ist.dayIndex, 0);
+
+  const group = {
+    schedule: {
+      daysOfWeek: [0],
+      startTime: '05:00 PM',
+      endTime: '06:00 PM',
+      timezone: 'Asia/Kolkata',
+    },
+  };
+  const occ = computeNextClassOccurrence(group, utcNow);
+  assert.ok(occ);
+  assert.equal(occ.occurrenceDateKey, '2026-11-29');
+  assert.equal(occ.t15FireAt.toISOString(), '2026-11-29T11:15:00.000Z');
+  assert.equal(occ.t0FireAt.toISOString(), '2026-11-29T11:30:00.000Z');
+});
+
+test('3. triggerClassAlerts dispatches at most once per window (T-15M & T-0M) and respects master ON/OFF switch', async () => {
+  const origGetSettings = NotificationSettings.getSingleton;
+  const origGroupFind = Group.find;
+  const origClaimSlot = AlertDispatchLog.claimDispatchSlot;
+  const origLedgerUpdate = AlertDispatchLog.findByIdAndUpdate;
+  const origNotifCreate = Notification.create;
+  const origDispatchFcm = fcmService.dispatchNotification;
+
+  const groupId = new mongoose.Types.ObjectId();
+  const ledgerSet = new Set();
+  const createdNotifs = [];
+
+  try {
+    NotificationSettings.getSingleton = async () => ({
+      classAlertsEnabled: false,
+      t15CallAlertEnabled: true,
+      classStartCallAlertEnabled: true,
+      legacyT5AlertEnabled: false,
+      callAlertSoundEnabled: true,
+      callAlertTimeoutSeconds: 45,
+      defaultTimezone: 'Asia/Kolkata',
+    });
+
+    const mockGroups = [
+      {
+        _id: groupId,
+        title: 'Vocal Evening Batch',
+        status: 'Active',
+        isActive: true,
+        meetUrl: 'https://meet.google.com/abc-defg-hij',
+        studentIds: [new mongoose.Types.ObjectId()],
+        teacherIds: [new mongoose.Types.ObjectId()],
+        schedule: {
+          daysOfWeek: [0], // Sunday 2026-11-29
+          startTime: '05:00 PM',
+          endTime: '06:00 PM',
+          timezone: 'Asia/Kolkata',
+        },
+        alertSettings: { enabled: true, t15Enabled: true, onStartEnabled: true, callAlertMode: true },
+        alertTemplates: {},
+      },
+    ];
+
+    Group.find = () => leanQuery(mockGroups);
+    AlertDispatchLog.claimDispatchSlot = async ({ groupId: gid, occurrenceDateKey, alertWindow }) => {
+      const key = `${gid}_${occurrenceDateKey}_${alertWindow}`;
+      if (ledgerSet.has(key)) return null;
+      ledgerSet.add(key);
+      return { _id: new mongoose.Types.ObjectId() };
+    };
+    AlertDispatchLog.findByIdAndUpdate = async () => ({});
+    Notification.create = async (doc) => {
+      const saved = { _id: new mongoose.Types.ObjectId(), ...doc };
+      createdNotifs.push(saved);
+      return saved;
+    };
+    fcmService.dispatchNotification = async () => {};
+
+    // Case A: Master switch OFF -> zero alerts even right on T-15m
+    const resPaused = createMockRes();
+    await notificationController.triggerClassAlerts(
+      { body: { mockNow: '2026-11-29T11:15:00.000Z' } },
+      resPaused
+    );
+    assert.equal(resPaused.body.data.pausedByMasterSwitch, true);
+    assert.equal(createdNotifs.length, 0);
+
+    // Case B: Master switch ON -> T-15m called twice (16:45 IST and 16:46 IST) -> strictly 1 alert!
+    NotificationSettings.getSingleton = async () => ({
+      classAlertsEnabled: true,
+      t15CallAlertEnabled: true,
+      classStartCallAlertEnabled: true,
+      legacyT5AlertEnabled: false,
+      callAlertSoundEnabled: true,
+      callAlertTimeoutSeconds: 45,
+      defaultTimezone: 'Asia/Kolkata',
+    });
+
+    const resTick1 = createMockRes();
+    await notificationController.triggerClassAlerts(
+      { body: { mockNow: '2026-11-29T11:15:00.000Z' } },
+      resTick1
+    );
+    const resTick2 = createMockRes();
+    await notificationController.triggerClassAlerts(
+      { body: { mockNow: '2026-11-29T11:16:00.000Z' } },
+      resTick2
+    );
+    assert.equal(resTick1.body.data.count, 1);
+    assert.equal(resTick1.body.data.dispatchedAlerts[0].alertType, 'CLASS_CALL_15M');
+    assert.equal(resTick2.body.data.count, 0);
+    assert.equal(resTick2.body.data.skippedAlreadySentCount, 1);
+
+    // Case C: Class Start (T-0m, 17:00 IST) -> dispatches 1 CLASS_CALL_START
+    const resStart = createMockRes();
+    await notificationController.triggerClassAlerts(
+      { body: { mockNow: '2026-11-29T11:30:00.000Z' } },
+      resStart
+    );
+    assert.equal(resStart.body.data.count, 1);
+    assert.equal(resStart.body.data.dispatchedAlerts[0].alertType, 'CLASS_CALL_START');
+    assert.equal(createdNotifs.length, 2);
+  } finally {
+    NotificationSettings.getSingleton = origGetSettings;
+    Group.find = origGroupFind;
+    AlertDispatchLog.claimDispatchSlot = origClaimSlot;
+    AlertDispatchLog.findByIdAndUpdate = origLedgerUpdate;
+    Notification.create = origNotifCreate;
+    fcmService.dispatchNotification = origDispatchFcm;
+  }
+});
+
+test('4. fcmService sends data-only payload for call alerts and avoids dual topic+multicast when tokens exist', async () => {
+  const origStudentFind = Student.find;
+  const origTeacherFind = Teacher.find;
+  const origGroupFind = Group.find;
+  const origUserFind = User.find;
+  const origSendChunks = fcmService._sendMulticastInChunks;
+
+  const { admin } = require('../src/config/firebase');
+  const origAdminAppsDescriptor = Object.getOwnPropertyDescriptor(admin, 'apps');
+
+  const capturedPayloads = [];
+  const capturedTokens = [];
+
+  try {
+    const gid = new mongoose.Types.ObjectId();
+    Group.find = () => leanQuery([{ _id: gid, studentIds: [], teacherIds: [] }]);
+    Student.find = () => leanQuery([{ fcmTokens: ['token_abc_1234567890', 'token_abc_1234567890'] }]);
+    Teacher.find = () => leanQuery([{ fcmTokens: ['token_xyz_1234567890'] }]);
+    User.find = () => leanQuery([]);
+
+    Object.defineProperty(admin, 'apps', { value: [{}], configurable: true });
+    fcmService._sendMulticastInChunks = async (tokens, payload) => {
+      capturedTokens.push(tokens);
+      capturedPayloads.push(payload);
+      return tokens.length;
+    };
+
+    await fcmService.dispatchNotification({
+      _id: new mongoose.Types.ObjectId(),
+      title: '📞 Live Class Starting Now',
+      message: 'Tap Join Now',
+      type: 'CLASS_CALL_START',
+      priority: 'URGENT',
+      targetAudience: 'BATCH_GROUPS',
+      targetGroupIds: [gid],
+      meetUrl: 'https://meet.google.com/live',
+      metadata: { alertWindow: 'T-0M', callAlert: true },
+    });
+
+    assert.equal(capturedTokens.length, 1);
+    assert.deepEqual(capturedTokens[0], ['token_abc_1234567890', 'token_xyz_1234567890']);
+    // Must omit top-level notification block on Android Call Alert so OS doesn't suppress call UI
+    assert.equal(capturedPayloads[0].notification, undefined);
+    assert.equal(capturedPayloads[0].data.isCallAlert, 'true');
+    assert.equal(capturedPayloads[0].android.priority, 'high');
+  } finally {
+    Student.find = origStudentFind;
+    Teacher.find = origTeacherFind;
+    Group.find = origGroupFind;
+    User.find = origUserFind;
+    fcmService._sendMulticastInChunks = origSendChunks;
+    if (origAdminAppsDescriptor) {
+      Object.defineProperty(admin, 'apps', origAdminAppsDescriptor);
+    }
+  }
+});
+
+test('5. getUpcomingNotifications returns chronologically sorted T-15M & T-0M alerts with ledger status', async () => {
+  const origGetSettings = NotificationSettings.getSingleton;
+  const origGroupFind = Group.find;
+  const origLogFind = AlertDispatchLog.find;
+
+  try {
+    const gid1 = new mongoose.Types.ObjectId();
+    const gid2 = new mongoose.Types.ObjectId();
+
+    NotificationSettings.getSingleton = async () => ({
+      classAlertsEnabled: true,
+      t15CallAlertEnabled: true,
+      classStartCallAlertEnabled: true,
+      legacyT5AlertEnabled: false,
+      callAlertSoundEnabled: true,
+      callAlertTimeoutSeconds: 45,
+      defaultTimezone: 'Asia/Kolkata',
+    });
+
+    Group.find = () =>
+      leanQuery([
+        {
+          _id: gid1,
+          title: 'Active Vocal',
+          code: 'VOC-01',
+          status: 'Active',
+          isActive: true,
+          meetUrl: 'https://meet.google.com/voc-1',
+          studentIds: [new mongoose.Types.ObjectId()],
+          teacherIds: [new mongoose.Types.ObjectId()],
+          schedule: { daysOfWeek: [0, 1, 2, 3, 4, 5, 6], startTime: '05:00 PM', endTime: '06:00 PM', timezone: 'Asia/Kolkata' },
+          alertSettings: { enabled: true, t15Enabled: true, onStartEnabled: true, callAlertMode: true },
+        },
+        {
+          _id: gid2,
+          title: 'Paused Tabla',
+          code: 'TAB-02',
+          status: 'Active',
+          isActive: true,
+          studentIds: [new mongoose.Types.ObjectId()],
+          teacherIds: [],
+          schedule: { daysOfWeek: [0, 1, 2, 3, 4, 5, 6], startTime: '07:00 PM', endTime: '08:00 PM', timezone: 'Asia/Kolkata' },
+          alertSettings: { enabled: false, t15Enabled: true, onStartEnabled: true, callAlertMode: true },
+        },
+      ]);
+
+    AlertDispatchLog.find = () => leanQuery([]);
+
+    const res = createMockRes();
+    await notificationController.getUpcomingNotifications({}, res, (e) => { throw e; });
+
+    assert.equal(res.body.data.upcoming.length, 4);
+    assert.equal(res.body.data.summary.totalBatches, 2);
+
+    const vocalT15 = res.body.data.upcoming.find((u) => u.groupId === gid1.toString() && u.alertWindow === 'T-15M');
+    const pausedItem = res.body.data.upcoming.find((u) => u.groupId === gid2.toString());
+    assert.ok(vocalT15);
+    assert.equal(vocalT15.isCallAlert, true);
+    assert.equal(pausedItem.status, 'DISABLED_BATCH');
+  } finally {
+    NotificationSettings.getSingleton = origGetSettings;
+    Group.find = origGroupFind;
+    AlertDispatchLog.find = origLogFind;
+  }
+});

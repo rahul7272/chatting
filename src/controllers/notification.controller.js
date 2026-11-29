@@ -1,5 +1,7 @@
 const mongoose = require('mongoose');
 const Notification = require('../models/Notification');
+const NotificationSettings = require('../models/NotificationSettings');
+const AlertDispatchLog = require('../models/AlertDispatchLog');
 const Group = require('../models/Group');
 const Message = require('../models/Message');
 const Student = require('../models/Student');
@@ -10,6 +12,13 @@ const statusCodes = require('../constants/statusCodes');
 const { broadcast, broadcastToUsers } = require('../config/socket');
 const socketEvents = require('../constants/socketEvents');
 const fcmService = require('../services/fcm.service');
+const {
+  parseTimeToMinutes,
+  resolveValidTimeZone,
+  getZonedDateParts,
+  getBatchDayIndices,
+  computeNextClassOccurrence,
+} = require('../utils/classScheduleTime');
 
 /**
  * Send an Announcement / Notification
@@ -466,35 +475,142 @@ const seedDummyNotifications = async (req, res, next) => {
   }
 };
 
-/**
- * Helper to parse schedule time e.g. "05:00 PM - 06:00 PM" into minutes from midnight
- */
-const parseTimeToMinutes = (timeStr) => {
-  if (!timeStr) return null;
-  const match = timeStr.match(/(\d{1,2}):(\d{2})\s*(AM|PM)?/i);
-  if (!match) return null;
-  let hours = parseInt(match[1]);
-  const minutes = parseInt(match[2]);
-  const period = (match[3] || '').toUpperCase();
+const _resolveGroupRecipientBreakdown = (group) => {
+  const studentSet = new Set((group?.studentIds || []).filter(Boolean).map(String));
+  const teacherSet = new Set((group?.teacherIds || []).filter(Boolean).map(String));
+  if (group?.teacherId) teacherSet.add(group.teacherId.toString());
+  const allSet = new Set([...studentSet, ...teacherSet]);
+  return {
+    studentCount: studentSet.size,
+    teacherCount: teacherSet.size,
+    recipientsCount: allSet.size,
+  };
+};
 
-  if (period === 'PM' && hours < 12) hours += 12;
-  if (period === 'AM' && hours === 12) hours = 0;
+const ALERT_WINDOW_SPECS = {
+  'T-15M': {
+    callType: 'CLASS_CALL_15M',
+    standardType: 'CLASS_REMINDER_15M',
+    priority: 'HIGH',
+    titleKey: 't15Title',
+    messageKey: 't15Message',
+    label: '15 Min Before Call Alert',
+    defaultCallTitle: (g) => `📞 Class Call Alert: ${g.title} starts in 15 mins`,
+    defaultStdTitle: (g) => `🔔 Class Reminder: ${g.title} begins in 15 minutes`,
+    defaultMessage: (g, meetLink) =>
+      `Get your instruments ready. ${g.title} class starts in 15 minutes (${g.schedule?.startTime || 'soon'}).${meetLink ? ' Tap Join Class to enter.' : ''}`,
+  },
+  'T-0M': {
+    callType: 'CLASS_CALL_START',
+    standardType: 'CLASS_CALL_START',
+    priority: 'URGENT',
+    titleKey: 't0Title',
+    messageKey: 't0Message',
+    label: 'Class Start Call Alert',
+    defaultCallTitle: (g) => `📞 Live Class Starting Now: ${g.title}`,
+    defaultStdTitle: (g) => `📞 Class Starting Now: ${g.title}`,
+    defaultMessage: (g, meetLink) =>
+      `Your live class for ${g.title} is starting now! Tap Join Now to enter the session.${meetLink ? '' : ' Open batch chat for updates.'}`,
+  },
+  'T-5M': {
+    callType: 'CLASS_ALERT_5M',
+    standardType: 'CLASS_ALERT_5M',
+    priority: 'HIGH',
+    titleKey: 't5Title',
+    messageKey: 't5Message',
+    label: '5 Min Legacy Alert',
+    defaultCallTitle: (g) => `⚡ Urgent Class Alert: ${g.title} starts in 5 minutes!`,
+    defaultStdTitle: (g) => `⚡ Urgent Class Alert: ${g.title} starts in 5 minutes!`,
+    defaultMessage: (g) =>
+      `Your live music session for ${g.title} starts in 5 minutes. Tap "Join Now" to enter the classroom.`,
+  },
+};
 
-  return hours * 60 + minutes;
+const _buildClassAlertPayload = ({
+  group,
+  windowKey,
+  useCallAlert = true,
+  timeoutSeconds = 45,
+  customTitle = '',
+  customMessage = '',
+  isTest = false,
+}) => {
+  const meetLink = group.meetUrl || group.meetLink || group.googleMeet?.meetUrl || '';
+  const templates = group.alertTemplates || {};
+
+  if (windowKey === 'CUSTOM') {
+    const title = (customTitle && customTitle.trim()) || `📢 Class Notice: ${group.title}`;
+    const message = (customMessage && customMessage.trim()) || `Please check the latest update for ${group.title}.`;
+    return {
+      title,
+      message,
+      type: 'ANNOUNCEMENT',
+      priority: 'STANDARD',
+      meetLink,
+      actionUrl: meetLink || `/groups/${group._id}`,
+      metadata: {
+        isTest: false,
+        alertWindow: 'Custom',
+        callAlert: false,
+        ringtoneAlert: false,
+      },
+    };
+  }
+
+  const spec = ALERT_WINDOW_SPECS[windowKey] || ALERT_WINDOW_SPECS['T-0M'];
+  const savedTitle = (templates[spec.titleKey] || '').trim();
+  const savedMsg = (templates[spec.messageKey] || '').trim();
+
+  const title =
+    (customTitle && customTitle.trim()) ||
+    savedTitle ||
+    (useCallAlert ? spec.defaultCallTitle(group) : spec.defaultStdTitle(group));
+  const message =
+    (customMessage && customMessage.trim()) ||
+    savedMsg ||
+    spec.defaultMessage(group, meetLink);
+
+  return {
+    title,
+    message,
+    type: useCallAlert ? spec.callType : spec.standardType,
+    priority: spec.priority,
+    meetLink,
+    actionUrl: meetLink || `/groups/${group._id}`,
+    metadata: {
+      isTest,
+      alertWindow: windowKey,
+      highPriorityNotification: true,
+      callAlert: Boolean(useCallAlert),
+      ringtoneAlert: Boolean(useCallAlert),
+      timeoutSeconds,
+    },
+  };
 };
 
 /**
- * Trigger Class Alert (T-15m and T-5m)
- * Automatically called via interval or triggered manually by Admin
+ * Trigger Class Alerts (T-15m & Class Start T-0m Call Alerts, plus optional legacy T-5m)
+ * Automatically called every 60s; protected by AlertDispatchLog unique constraint & ON/OFF switches.
  */
 const triggerClassAlerts = async (req, res, next) => {
   try {
-    const now = new Date();
-    const currentMinutes = now.getHours() * 60 + now.getMinutes();
+    const settings = await NotificationSettings.getSingleton();
+    const forceBypassMaster = Boolean(req?.body?.bypassMasterToggle);
 
-    // Map day of week (0=Sun, 1=Mon, ..., 6=Sat)
-    const dayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-    const currentDayName = dayNames[now.getDay()];
+    if (!settings.classAlertsEnabled && !forceBypassMaster) {
+      if (res) {
+        return successResponse(
+          res,
+          { dispatchedAlerts: [], count: 0, pausedByMasterSwitch: true },
+          'Automated class alerts are currently turned OFF in Admin Panel.'
+        );
+      }
+      return { dispatchedAlerts: [], count: 0, pausedByMasterSwitch: true };
+    }
+
+    const now = req?.body?.mockNow ? new Date(req.body.mockNow) : new Date();
+    const ignoreDayCheck = Boolean(req?.body?.ignoreDayCheck);
+    const requestedTestType = req?.body?.testType;
 
     const activeGroups = await Group.find({
       status: 'Active',
@@ -502,107 +618,159 @@ const triggerClassAlerts = async (req, res, next) => {
     }).lean();
 
     const dispatchedAlerts = [];
-
-    const forceAll = Boolean(req?.body?.forceAll);
-    const testType = req?.body?.testType;
+    const skippedAlreadySent = [];
 
     for (const group of activeGroups) {
+      const batchAlertSettings = group.alertSettings || {};
+      if (batchAlertSettings.enabled === false) continue;
+
       const schedule = group.schedule || {};
-      const days = schedule.dayNames?.length ? schedule.dayNames : (schedule.days || []);
-      const daysOfWeek = Array.isArray(schedule.daysOfWeek) ? schedule.daysOfWeek : [];
       const startTimeStr = schedule.startTime || '';
-
-      // Check if group meets today (supports dayNames, days, or numeric daysOfWeek)
-      const meetsToday =
-        daysOfWeek.includes(now.getDay()) ||
-        days.some((d) => d.toLowerCase().includes(currentDayName.toLowerCase()));
-      if (!meetsToday && !forceAll) continue;
-
       const classMinutes = parseTimeToMinutes(startTimeStr);
-      if (classMinutes === null && !forceAll) continue;
+      if (classMinutes === null && !requestedTestType) continue;
 
-      const diffMinutes = classMinutes !== null ? classMinutes - currentMinutes : 15;
+      const tz = resolveValidTimeZone(schedule.timezone || settings.defaultTimezone);
+      const zonedNow = getZonedDateParts(now, tz);
+      const dayIndices = getBatchDayIndices(schedule);
+      const meetsToday = dayIndices.includes(zonedNow.dayIndex);
 
-      // T-15 Minutes: Standard Reminder (11 to 17 minutes before class)
-      const isT15 = (diffMinutes >= 11 && diffMinutes <= 18) || testType === 'T-15';
+      if (!meetsToday && !ignoreDayCheck) continue;
 
-      // T-5 Minutes: High-Priority Urgent Alert (2 to 7 minutes before class)
-      const isT5 = (diffMinutes >= 2 && diffMinutes <= 7) || testType === 'T-5';
+      const diffMinutes = classMinutes !== null ? classMinutes - zonedNow.totalMinutes : 15;
+      const t15Allowed = settings.t15CallAlertEnabled !== false && batchAlertSettings.t15Enabled !== false;
+      const t0Allowed = settings.classStartCallAlertEnabled !== false && batchAlertSettings.onStartEnabled !== false;
+      const t5Allowed = settings.legacyT5AlertEnabled === true && batchAlertSettings.t5Enabled === true;
 
-      if (isT15 || isT5) {
-        const alertType = isT5 ? 'CLASS_ALERT_5M' : 'CLASS_REMINDER_15M';
-        const priority = isT5 ? 'HIGH' : 'STANDARD';
-        const templates = group.alertTemplates || {};
+      const matchedWindows = [];
+      if ((t15Allowed && diffMinutes >= 14 && diffMinutes <= 16) || requestedTestType === 'T-15') {
+        matchedWindows.push('T-15M');
+      }
+      if ((t0Allowed && diffMinutes >= -1 && diffMinutes <= 1) || requestedTestType === 'T-0') {
+        matchedWindows.push('T-0M');
+      }
+      if ((t5Allowed && diffMinutes >= 4 && diffMinutes <= 6) || requestedTestType === 'T-5') {
+        matchedWindows.push('T-5M');
+      }
 
-        const defaultTitle = isT5
-          ? `⚡ Urgent Class Alert: ${group.title} starts in 5 minutes!`
-          : `🔔 Class Reminder: ${group.title} begins in 15 minutes`;
+      if (matchedWindows.length === 0) continue;
 
-        const title = (isT5 ? templates.t5Title : templates.t15Title)?.trim() || defaultTitle;
+      const { recipientsCount } = _resolveGroupRecipientBreakdown(group);
+      const useCallAlert =
+        settings.callAlertSoundEnabled !== false && batchAlertSettings.callAlertMode !== false;
 
-        const meetLink = group.meetUrl || group.meetLink || group.googleMeet?.meetUrl || '';
-        const defaultMessage = isT5
-          ? `Your live music session is starting right now. Tap "Join Now" to enter the classroom.`
-          : `Get your instruments ready. Class is scheduled for ${startTimeStr || 'soon'}.${meetLink ? ` Meet link is ready.` : ''}`;
-
-        const message = (isT5 ? templates.t5Message : templates.t15Message)?.trim() || defaultMessage;
-
-        const notification = await Notification.create({
-          title,
-          message,
-          type: alertType,
-          priority,
-          targetAudience: 'BATCH_GROUPS',
-          targetGroupIds: [group._id],
-          targetGroupTitles: [group.title],
-          classId: group._id,
-          classTitle: group.title,
-          meetUrl: meetLink,
-          actionUrl: meetLink || `/groups/${group._id}`,
-          sentBy: 'Automated Class Dispatcher',
-          sentAt: new Date(),
-          recipientsCount: (group.studentIds?.length || 0) + (group.teacherIds?.length || 0),
-          metadata: {
-            alertWindow: isT5 ? 'T-5m' : 'T-15m',
-            highPriorityNotification: isT5,
-            ringtoneAlert: isT5,
-          },
+      for (const windowKey of matchedWindows) {
+        // Atomic deduplication: reserve unique { groupId, occurrenceDateKey, alertWindow } slot
+        const claimedSlot = await AlertDispatchLog.claimDispatchSlot({
+          groupId: group._id,
+          occurrenceDateKey: zonedNow.dateKey,
+          alertWindow: windowKey,
+          scheduledStartTime: startTimeStr,
+          timezone: tz,
         });
 
-        // Broadcast over WebSockets
-        try {
-          broadcast('new_notification', notification, group._id.toString());
-          broadcast('class_started', {
-            groupId: group._id,
-            title: group.title,
-            meetUrl: meetLink,
-            alertType,
-          }, group._id.toString());
-        } catch (e) {
-          console.warn('[Broadcast Error]:', e.message);
+        if (!claimedSlot) {
+          skippedAlreadySent.push({ groupId: group._id, alertWindow: windowKey });
+          continue;
         }
 
-        // Native Mobile Push Dispatch (FCM)
-        fcmService.dispatchNotification(notification).catch((fcmErr) => {
-          console.warn('[FCM Class Alert Dispatch Warning]:', fcmErr.message);
-        });
+        try {
+          const payload = _buildClassAlertPayload({
+            group,
+            windowKey,
+            useCallAlert,
+            timeoutSeconds: settings.callAlertTimeoutSeconds || 45,
+          });
 
-        dispatchedAlerts.push({
-          groupId: group._id,
-          batchTitle: group.title,
-          alertType,
-          priority,
-        });
+          const notification = await Notification.create({
+            title: payload.title,
+            message: payload.message,
+            type: payload.type,
+            priority: payload.priority,
+            targetAudience: 'BATCH_GROUPS',
+            targetGroupIds: [group._id],
+            targetGroupTitles: [group.title],
+            classId: group._id,
+            classTitle: group.title,
+            meetUrl: payload.meetLink,
+            actionUrl: payload.actionUrl,
+            sentBy: 'Automated Class Dispatcher',
+            sentAt: now,
+            recipientsCount,
+            metadata: {
+              ...payload.metadata,
+              occurrenceDateKey: zonedNow.dateKey,
+              timezone: tz,
+            },
+          });
+
+          if (claimedSlot._id) {
+            await AlertDispatchLog.findByIdAndUpdate(claimedSlot._id, {
+              $set: {
+                status: 'SENT',
+                notificationId: notification._id,
+                recipientsCount,
+                dispatchedAt: now,
+              },
+            }).catch(() => {});
+          }
+
+          // Room-scoped real-time broadcast over WebSockets
+          try {
+            broadcast('new_notification', notification, group._id.toString());
+            if (windowKey === 'T-0M') {
+              broadcast(
+                'class_started',
+                {
+                  groupId: group._id,
+                  title: group.title,
+                  meetUrl: payload.meetLink,
+                  alertType: payload.type,
+                },
+                group._id.toString()
+              );
+            }
+          } catch (e) {
+            console.warn('[Broadcast Error]:', e.message);
+          }
+
+          // Native Mobile Push Dispatch (FCM)
+          fcmService.dispatchNotification(notification).catch((fcmErr) => {
+            console.warn('[FCM Class Alert Dispatch Warning]:', fcmErr.message);
+          });
+
+          dispatchedAlerts.push({
+            groupId: group._id,
+            batchTitle: group.title,
+            alertWindow: windowKey,
+            alertType: payload.type,
+            priority: payload.priority,
+            occurrenceDateKey: zonedNow.dateKey,
+          });
+        } catch (sendErr) {
+          if (claimedSlot._id) {
+            await AlertDispatchLog.findByIdAndUpdate(claimedSlot._id, {
+              $set: { status: 'FAILED' },
+            }).catch(() => {});
+          }
+          throw sendErr;
+        }
       }
     }
+
+    const resultPayload = {
+      dispatchedAlerts,
+      count: dispatchedAlerts.length,
+      skippedAlreadySentCount: skippedAlreadySent.length,
+    };
 
     if (res) {
       return successResponse(
         res,
-        { dispatchedAlerts, count: dispatchedAlerts.length },
-        `Checked ${activeGroups.length} batches. Dispatched ${dispatchedAlerts.length} class alerts.`
+        resultPayload,
+        `Checked ${activeGroups.length} active batches. Dispatched ${dispatchedAlerts.length} alert(s), skipped ${skippedAlreadySent.length} already-sent window(s).`
       );
     }
+    return resultPayload;
   } catch (err) {
     if (next) return next(err);
     console.error('[Error in triggerClassAlerts]:', err.message);
@@ -610,63 +778,63 @@ const triggerClassAlerts = async (req, res, next) => {
 };
 
 /**
- * Test Fire a T-15m or T-5m class alert (or custom message) for a specific batch on demand
+ * Test Fire a T-15m Call Alert, Class Start (T-0m) Call Alert, T-5m, or Custom message on demand
  */
 const triggerTestAlert = async (req, res, next) => {
   try {
     const { groupId } = req.params;
-    const { alertType = 'T-5', customTitle, customMessage, postToChat = false } = req.body; // 'T-15' | 'T-5' | 'CUSTOM'
+    const { alertType = 'T-0', customTitle, customMessage, postToChat = false } = req.body;
 
     const group = await Group.findById(groupId).lean();
     if (!group) {
       return errorResponse(res, 'Batch group not found.', statusCodes.NOT_FOUND);
     }
 
-    const isT5 = alertType === 'T-5';
-    const isCustom = alertType === 'CUSTOM';
-    const typeEnum = isCustom ? 'ANNOUNCEMENT' : (isT5 ? 'CLASS_ALERT_5M' : 'CLASS_REMINDER_15M');
-    const priority = isT5 ? 'HIGH' : 'STANDARD';
-    const meetLink = group.meetUrl || group.meetLink || group.googleMeet?.meetUrl || '';
-    const templates = group.alertTemplates || {};
+    const normalizedType = String(alertType || 'T-0').toUpperCase();
+    const windowKey =
+      normalizedType === 'CUSTOM'
+        ? 'CUSTOM'
+        : normalizedType === 'T-15' || normalizedType === 'T-15M'
+          ? 'T-15M'
+          : normalizedType === 'T-5' || normalizedType === 'T-5M'
+            ? 'T-5M'
+            : 'T-0M';
+
+    const settings = await NotificationSettings.getSingleton();
+    const useCallAlert =
+      windowKey !== 'CUSTOM' &&
+      settings.callAlertSoundEnabled !== false &&
+      group.alertSettings?.callAlertMode !== false;
+
+    const payload = _buildClassAlertPayload({
+      group,
+      windowKey,
+      useCallAlert,
+      timeoutSeconds: settings.callAlertTimeoutSeconds || 45,
+      customTitle,
+      customMessage,
+      isTest: windowKey !== 'CUSTOM',
+    });
+
     const senderName = req.user?.name || 'Admin Console';
-
-    const fallbackTitle = isCustom
-      ? `📢 Class Notice: ${group.title}`
-      : (isT5
-          ? `⚡ High-Priority Class Alert: ${group.title} starts in 5 mins!`
-          : `🔔 Class Reminder: ${group.title} starts in 15 mins`);
-
-    const fallbackMessage = isCustom
-      ? `Please check the latest update for ${group.title}.`
-      : (isT5
-          ? `Your live class for ${group.title} is starting soon. Tap "Join Now" to enter.`
-          : `Reminder: ${group.title} class begins in 15 minutes. Keep your instruments ready.`);
-
-    const savedTemplateTitle = isT5 ? templates.t5Title : (!isCustom ? templates.t15Title : '');
-    const savedTemplateMsg = isT5 ? templates.t5Message : (!isCustom ? templates.t15Message : '');
-
-    const title = (customTitle && customTitle.trim()) || (savedTemplateTitle && savedTemplateTitle.trim()) || fallbackTitle;
-    const message = (customMessage && customMessage.trim()) || (savedTemplateMsg && savedTemplateMsg.trim()) || fallbackMessage;
+    const { recipientsCount } = _resolveGroupRecipientBreakdown(group);
 
     const notification = await Notification.create({
-      title,
-      message,
-      type: typeEnum,
-      priority,
+      title: payload.title,
+      message: payload.message,
+      type: payload.type,
+      priority: payload.priority,
       targetAudience: 'BATCH_GROUPS',
       targetGroupIds: [group._id],
       targetGroupTitles: [group.title],
       classId: group._id,
       classTitle: group.title,
-      meetUrl: meetLink,
-      actionUrl: meetLink || `/groups/${group._id}`,
+      meetUrl: payload.meetLink,
+      actionUrl: payload.actionUrl,
       sentBy: senderName,
       sentAt: new Date(),
-      recipientsCount: (group.studentIds?.length || 0) + (group.teacherIds?.length || 0),
-      metadata: {
-        isTest: !isCustom,
-        alertWindow: isCustom ? 'Custom' : (isT5 ? 'T-5m' : 'T-15m'),
-      },
+      recipientsCount,
+      metadata: payload.metadata,
     });
 
     // Optionally also push system notice card into batch chat
@@ -675,16 +843,16 @@ const triggerTestAlert = async (req, res, next) => {
         const systemMsg = await Message.create({
           groupId: group._id,
           senderName,
-          text: `📢 [${priority === 'HIGH' ? 'URGENT NOTICE' : 'ANNOUNCEMENT'}]: ${title}\n${message}${meetLink ? `\n🔗 Class Link: ${meetLink}` : ''}`,
+          text: `📢 [${payload.priority === 'HIGH' || payload.priority === 'URGENT' ? 'URGENT NOTICE' : 'ANNOUNCEMENT'}]: ${payload.title}\n${payload.message}${payload.meetLink ? `\n🔗 Class Link: ${payload.meetLink}` : ''}`,
           type: 'SYSTEM',
           metadata: {
             notificationId: notification._id,
             isAnnouncement: true,
-            priority,
-            title,
-            messageBody: message,
-            meetUrl: meetLink,
-            actionUrl: meetLink,
+            priority: payload.priority,
+            title: payload.title,
+            messageBody: payload.message,
+            meetUrl: payload.meetLink,
+            actionUrl: payload.meetLink,
           },
         });
         broadcast(socketEvents.NEW_MESSAGE, systemMsg, group._id.toString());
@@ -693,10 +861,21 @@ const triggerTestAlert = async (req, res, next) => {
       }
     }
 
-    // Broadcast over WebSocket to all clients in group
+    // Single room-scoped WebSocket broadcast (prevents double delivery)
     try {
       broadcast('new_notification', notification, group._id.toString());
-      broadcast('new_notification', notification); // Also universal for instant delivery
+      if (windowKey === 'T-0M') {
+        broadcast(
+          'class_started',
+          {
+            groupId: group._id,
+            title: group.title,
+            meetUrl: payload.meetLink,
+            alertType: payload.type,
+          },
+          group._id.toString()
+        );
+      }
     } catch (e) {
       console.warn('[Broadcast Error in triggerTestAlert]:', e.message);
     }
@@ -706,12 +885,17 @@ const triggerTestAlert = async (req, res, next) => {
       console.warn('[FCM Test Alert Dispatch Warning]:', fcmErr.message);
     });
 
+    const labelMap = {
+      CUSTOM: `Custom notice dispatched to ${group.title}.`,
+      'T-15M': `15-min Call Alert dispatched to ${group.title}.`,
+      'T-0M': `Class-Start Call Alert dispatched to ${group.title}.`,
+      'T-5M': `T-5 Minute Alert dispatched to ${group.title}.`,
+    };
+
     return successResponse(
       res,
       { notification },
-      isCustom
-        ? `Custom notice dispatched to ${group.title}.`
-        : `${isT5 ? 'T-5 Minute High-Priority Alert' : 'T-15 Minute Reminder'} dispatched to ${group.title}.`
+      labelMap[windowKey] || `Alert dispatched to ${group.title}.`
     );
   } catch (err) {
     next(err);
@@ -719,7 +903,7 @@ const triggerTestAlert = async (req, res, next) => {
 };
 
 /**
- * Update custom editable T-15m & T-5m alert messages for a specific batch
+ * Update custom editable T-15m, Class-Start T-0m & T-5m alert messages (and optional alertSettings) for a batch
  * PUT /api/v1/notifications/batch-alerts/:groupId
  */
 const updateBatchAlertTemplates = async (req, res, next) => {
@@ -729,23 +913,41 @@ const updateBatchAlertTemplates = async (req, res, next) => {
       return errorResponse(res, 'Invalid batch ID.', statusCodes.BAD_REQUEST);
     }
 
-    const { t15Title = '', t15Message = '', t5Title = '', t5Message = '' } = req.body;
+    const {
+      t15Title = '',
+      t15Message = '',
+      t0Title = '',
+      t0Message = '',
+      t5Title = '',
+      t5Message = '',
+      alertSettings,
+    } = req.body;
+
+    const updateDoc = {
+      alertTemplates: {
+        t15Title: String(t15Title).trim(),
+        t15Message: String(t15Message).trim(),
+        t0Title: String(t0Title).trim(),
+        t0Message: String(t0Message).trim(),
+        t5Title: String(t5Title).trim(),
+        t5Message: String(t5Message).trim(),
+      },
+    };
+
+    if (alertSettings && typeof alertSettings === 'object') {
+      if (typeof alertSettings.enabled === 'boolean') updateDoc['alertSettings.enabled'] = alertSettings.enabled;
+      if (typeof alertSettings.t15Enabled === 'boolean') updateDoc['alertSettings.t15Enabled'] = alertSettings.t15Enabled;
+      if (typeof alertSettings.onStartEnabled === 'boolean') updateDoc['alertSettings.onStartEnabled'] = alertSettings.onStartEnabled;
+      if (typeof alertSettings.t5Enabled === 'boolean') updateDoc['alertSettings.t5Enabled'] = alertSettings.t5Enabled;
+      if (typeof alertSettings.callAlertMode === 'boolean') updateDoc['alertSettings.callAlertMode'] = alertSettings.callAlertMode;
+    }
 
     const updated = await Group.findByIdAndUpdate(
       groupId,
-      {
-        $set: {
-          alertTemplates: {
-            t15Title: String(t15Title).trim(),
-            t15Message: String(t15Message).trim(),
-            t5Title: String(t5Title).trim(),
-            t5Message: String(t5Message).trim(),
-          },
-        },
-      },
+      { $set: updateDoc },
       { new: true }
     )
-      .select('title code alertTemplates')
+      .select('title code alertTemplates alertSettings')
       .lean();
 
     if (!updated) {
@@ -757,6 +959,263 @@ const updateBatchAlertTemplates = async (req, res, next) => {
       { batch: updated },
       `Alert message templates updated for ${updated.title}.`
     );
+  } catch (err) {
+    next(err);
+  }
+};
+
+/**
+ * Instant ON / OFF toggle for a batch's automated alerts
+ * PATCH /api/v1/notifications/batch-alerts/:groupId/toggle
+ */
+const toggleBatchAlerts = async (req, res, next) => {
+  try {
+    const { groupId } = req.params;
+    if (!groupId || !mongoose.Types.ObjectId.isValid(groupId)) {
+      return errorResponse(res, 'Invalid batch ID.', statusCodes.BAD_REQUEST);
+    }
+
+    const allowedKeys = ['enabled', 't15Enabled', 'onStartEnabled', 't5Enabled', 'callAlertMode'];
+    const setFields = {};
+    for (const key of allowedKeys) {
+      if (typeof req.body?.[key] === 'boolean') {
+        setFields[`alertSettings.${key}`] = req.body[key];
+      }
+    }
+
+    if (Object.keys(setFields).length === 0) {
+      return errorResponse(res, 'Provide at least one boolean alert setting to update.', statusCodes.BAD_REQUEST);
+    }
+
+    const updated = await Group.findByIdAndUpdate(
+      groupId,
+      { $set: setFields },
+      { new: true }
+    )
+      .select('title code alertSettings alertTemplates')
+      .lean();
+
+    if (!updated) {
+      return errorResponse(res, 'Batch group not found.', statusCodes.NOT_FOUND);
+    }
+
+    return successResponse(
+      res,
+      { batch: updated },
+      `Updated alert switches for ${updated.title}.`
+    );
+  } catch (err) {
+    next(err);
+  }
+};
+
+/**
+ * Get global automated notification ON/OFF settings
+ * GET /api/v1/notifications/settings
+ */
+const getNotificationSettings = async (req, res, next) => {
+  try {
+    const settings = await NotificationSettings.getSingleton();
+    return successResponse(res, { settings });
+  } catch (err) {
+    next(err);
+  }
+};
+
+/**
+ * Update global automated notification ON/OFF settings
+ * PUT /api/v1/notifications/settings
+ */
+const updateNotificationSettings = async (req, res, next) => {
+  try {
+    const allowedBooleans = [
+      'classAlertsEnabled',
+      't15CallAlertEnabled',
+      'classStartCallAlertEnabled',
+      'legacyT5AlertEnabled',
+      'callAlertSoundEnabled',
+    ];
+
+    const setFields = {
+      updatedBy: req.user?.name || 'Admin Console',
+    };
+    for (const key of allowedBooleans) {
+      if (typeof req.body?.[key] === 'boolean') {
+        setFields[key] = req.body[key];
+      }
+    }
+    if (typeof req.body?.callAlertTimeoutSeconds === 'number') {
+      const clamped = Math.min(120, Math.max(15, Math.round(req.body.callAlertTimeoutSeconds)));
+      setFields.callAlertTimeoutSeconds = clamped;
+    }
+    if (typeof req.body?.defaultTimezone === 'string' && req.body.defaultTimezone.trim()) {
+      setFields.defaultTimezone = resolveValidTimeZone(req.body.defaultTimezone);
+    }
+
+    const settings = await NotificationSettings.findOneAndUpdate(
+      { key: 'global' },
+      { $set: setFields, $setOnInsert: { key: 'global' } },
+      { new: true, upsert: true }
+    ).lean();
+
+    return successResponse(
+      res,
+      { settings },
+      `Automated class alerts ${settings.classAlertsEnabled ? 'turned ON' : 'turned OFF'}.`
+    );
+  } catch (err) {
+    next(err);
+  }
+};
+
+/**
+ * Upcoming notification queue & details across all active batches
+ * GET /api/v1/notifications/upcoming
+ */
+const getUpcomingNotifications = async (req, res, next) => {
+  try {
+    const now = new Date();
+    const settings = await NotificationSettings.getSingleton();
+    const groups = await Group.find({ status: 'Active', isActive: true })
+      .select('title code status schedule meetUrl meetLink googleMeet alertTemplates alertSettings studentIds teacherIds teacherId')
+      .lean();
+
+    const batchOccurrences = groups
+      .map((g) => ({
+        group: g,
+        occurrence: computeNextClassOccurrence(g, now, settings.defaultTimezone),
+      }))
+      .filter((entry) => entry.occurrence !== null);
+
+    const groupIds = batchOccurrences.map((e) => e.group._id);
+    const dateKeys = [...new Set(batchOccurrences.map((e) => e.occurrence.occurrenceDateKey))];
+
+    const dispatchLogs =
+      groupIds.length > 0 && dateKeys.length > 0
+        ? await AlertDispatchLog.find({
+            groupId: { $in: groupIds },
+            occurrenceDateKey: { $in: dateKeys },
+          }).lean()
+        : [];
+
+    const logIndex = new Map();
+    dispatchLogs.forEach((l) => {
+      logIndex.set(`${l.groupId.toString()}_${l.occurrenceDateKey}_${l.alertWindow}`, l);
+    });
+
+    const activeWindows = ['T-15M', 'T-0M'];
+    if (settings.legacyT5AlertEnabled) {
+      activeWindows.push('T-5M');
+    }
+
+    const upcoming = [];
+    let scheduledAlertsCount = 0;
+    let sentTodayCount = 0;
+    let pausedCount = 0;
+
+    for (const { group, occurrence } of batchOccurrences) {
+      const gid = group._id.toString();
+      const batchAlertSettings = group.alertSettings || {};
+      const batchEnabled = batchAlertSettings.enabled !== false;
+      const useCallAlert =
+        settings.callAlertSoundEnabled !== false && batchAlertSettings.callAlertMode !== false;
+      const { studentCount, teacherCount, recipientsCount } = _resolveGroupRecipientBreakdown(group);
+      const meetUrl = group.meetUrl || group.meetLink || group.googleMeet?.meetUrl || '';
+
+      for (const windowKey of activeWindows) {
+        const fireDate =
+          windowKey === 'T-15M'
+            ? occurrence.t15FireAt
+            : windowKey === 'T-0M'
+              ? occurrence.t0FireAt
+              : occurrence.t5FireAt;
+
+        const windowEnabled =
+          windowKey === 'T-15M'
+            ? settings.t15CallAlertEnabled !== false && batchAlertSettings.t15Enabled !== false
+            : windowKey === 'T-0M'
+              ? settings.classStartCallAlertEnabled !== false && batchAlertSettings.onStartEnabled !== false
+              : settings.legacyT5AlertEnabled === true && batchAlertSettings.t5Enabled === true;
+
+        const logEntry = logIndex.get(`${gid}_${occurrence.occurrenceDateKey}_${windowKey}`);
+
+        let status = 'SCHEDULED';
+        if (logEntry?.status === 'SENT') {
+          status = 'SENT';
+          if (occurrence.isToday) sentTodayCount += 1;
+        } else if (logEntry?.status === 'FAILED') {
+          status = 'FAILED';
+        } else if (!settings.classAlertsEnabled) {
+          status = 'PAUSED_GLOBAL';
+          pausedCount += 1;
+        } else if (!batchEnabled) {
+          status = 'DISABLED_BATCH';
+          pausedCount += 1;
+        } else if (!windowEnabled) {
+          status = 'WINDOW_OFF';
+          pausedCount += 1;
+        } else if (fireDate.getTime() < now.getTime() - 2 * 60 * 1000) {
+          status = 'MISSED';
+        } else {
+          scheduledAlertsCount += 1;
+        }
+
+        const preview = _buildClassAlertPayload({
+          group,
+          windowKey,
+          useCallAlert,
+          timeoutSeconds: settings.callAlertTimeoutSeconds || 45,
+        });
+
+        upcoming.push({
+          id: `${gid}_${occurrence.occurrenceDateKey}_${windowKey}`,
+          groupId: gid,
+          batchTitle: group.title,
+          batchCode: group.code || '',
+          timezone: occurrence.timezone,
+          occurrenceDateKey: occurrence.occurrenceDateKey,
+          isToday: occurrence.isToday,
+          dayName: occurrence.dayName,
+          scheduledStartTime: occurrence.startTime,
+          alertWindow: windowKey,
+          alertTypeLabel: ALERT_WINDOW_SPECS[windowKey].label,
+          notificationType: preview.type,
+          isCallAlert: Boolean(preview.metadata.callAlert),
+          fireAtIso: fireDate.toISOString(),
+          classStartAtIso: occurrence.classStartAt.toISOString(),
+          msUntilFire: fireDate.getTime() - now.getTime(),
+          status,
+          dispatchedAtIso: logEntry?.dispatchedAt ? new Date(logEntry.dispatchedAt).toISOString() : null,
+          recipientsCount,
+          studentCount,
+          teacherCount,
+          meetUrl,
+          hasMeetUrl: Boolean(meetUrl && meetUrl.trim().length > 0),
+          previewTitle: preview.title,
+          previewMessage: preview.message,
+          batchEnabled,
+          windowEnabled,
+          globalEnabled: Boolean(settings.classAlertsEnabled),
+        });
+      }
+    }
+
+    upcoming.sort((a, b) => new Date(a.fireAtIso).getTime() - new Date(b.fireAtIso).getTime());
+
+    return successResponse(res, {
+      serverTimeIso: now.toISOString(),
+      settings,
+      summary: {
+        totalBatches: groups.length,
+        scheduledBatches: batchOccurrences.length,
+        upcomingTodayCount: batchOccurrences.filter((e) => e.occurrence.isToday).length,
+        scheduledAlertsCount,
+        sentTodayCount,
+        pausedCount,
+        globalEnabled: Boolean(settings.classAlertsEnabled),
+      },
+      upcoming,
+    });
   } catch (err) {
     next(err);
   }
@@ -787,21 +1246,32 @@ const registerDeviceToken = async (req, res, next) => {
 const getBatchesForNotifications = async (req, res, next) => {
   try {
     const groups = await Group.find({ status: { $ne: 'Archived' } })
-      .select('title code status schedule meetUrl meetLink googleMeet alertTemplates studentIds teacherIds')
+      .select('title code status schedule meetUrl meetLink googleMeet alertTemplates alertSettings studentIds teacherIds teacherId')
       .lean();
 
-    const formatted = groups.map((g) => ({
-      id: g._id,
-      _id: g._id,
-      title: g.title,
-      code: g.code,
-      status: g.status,
-      schedule: g.schedule,
-      meetUrl: g.meetUrl || g.meetLink || g.googleMeet?.meetUrl || '',
-      alertTemplates: g.alertTemplates || {},
-      studentCount: g.studentIds?.length || 0,
-      teacherCount: g.teacherIds?.length || 0,
-    }));
+    const formatted = groups.map((g) => {
+      const { studentCount, teacherCount, recipientsCount } = _resolveGroupRecipientBreakdown(g);
+      return {
+        id: g._id,
+        _id: g._id,
+        title: g.title,
+        code: g.code,
+        status: g.status,
+        schedule: g.schedule,
+        meetUrl: g.meetUrl || g.meetLink || g.googleMeet?.meetUrl || '',
+        alertTemplates: g.alertTemplates || {},
+        alertSettings: {
+          enabled: g.alertSettings?.enabled !== false,
+          t15Enabled: g.alertSettings?.t15Enabled !== false,
+          onStartEnabled: g.alertSettings?.onStartEnabled !== false,
+          t5Enabled: g.alertSettings?.t5Enabled === true,
+          callAlertMode: g.alertSettings?.callAlertMode !== false,
+        },
+        studentCount,
+        teacherCount,
+        recipientsCount,
+      };
+    });
 
     return successResponse(res, { batches: formatted });
   } catch (err) {
@@ -906,6 +1376,10 @@ module.exports = {
   triggerClassAlerts,
   triggerTestAlert,
   updateBatchAlertTemplates,
+  toggleBatchAlerts,
+  getNotificationSettings,
+  updateNotificationSettings,
+  getUpcomingNotifications,
   getBatchesForNotifications,
   getAudienceDirectory,
   seedDummyNotifications,

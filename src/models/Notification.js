@@ -14,7 +14,16 @@ const NotificationSchema = new mongoose.Schema(
     },
     type: {
       type: String,
-      enum: ['ANNOUNCEMENT', 'BATCH_NOTICE', 'CLASS_REMINDER_15M', 'CLASS_ALERT_5M', 'SYSTEM', 'MESSAGE'],
+      enum: [
+        'ANNOUNCEMENT',
+        'BATCH_NOTICE',
+        'CLASS_REMINDER_15M',
+        'CLASS_CALL_15M',
+        'CLASS_CALL_START',
+        'CLASS_ALERT_5M',
+        'SYSTEM',
+        'MESSAGE',
+      ],
       default: 'ANNOUNCEMENT',
     },
     priority: {

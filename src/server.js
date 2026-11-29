@@ -25,13 +25,21 @@ const startServer = async () => {
     console.log(`====================================================`);
   });
 
-  // Automated Background Dispatcher for T-15m and T-5m Class Alerts
+  // Automated Background Dispatcher for T-15m & Class-Start (T-0m) Call Alerts
   const notificationController = require('./controllers/notification.controller');
+  let isClassAlertScanRunning = false;
   setInterval(() => {
-    notificationController.triggerClassAlerts(null, null, null).catch((err) => {
-      // Background catch
-    });
-  }, 60 * 1000); // Check every 60 seconds
+    if (isClassAlertScanRunning) return;
+    isClassAlertScanRunning = true;
+    notificationController
+      .triggerClassAlerts(null, null, null)
+      .catch(() => {
+        // Background catch
+      })
+      .finally(() => {
+        isClassAlertScanRunning = false;
+      });
+  }, 60 * 1000); // Check every 60 seconds (deduped atomically via AlertDispatchLog)
 
   // Automated Background Dispatcher for Scheduled Chat Messages
   const chatService = require('./services/chat.service');

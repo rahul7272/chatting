@@ -184,12 +184,22 @@ const GroupSchema = new mongoose.Schema(
       timezone: { type: String, default: 'Asia/Kolkata' },
       notes: { type: String, default: '' },
     },
-    // Custom Editable Class Alert Messages (T-15m & T-5m)
+    // Custom Editable Class Alert Messages (T-15m, Class Start T-0m & legacy T-5m)
     alertTemplates: {
       t15Title: { type: String, default: '', trim: true },
       t15Message: { type: String, default: '', trim: true },
+      t0Title: { type: String, default: '', trim: true },
+      t0Message: { type: String, default: '', trim: true },
       t5Title: { type: String, default: '', trim: true },
       t5Message: { type: String, default: '', trim: true },
+    },
+    // Per-Batch Automated Notification ON/OFF Settings
+    alertSettings: {
+      enabled: { type: Boolean, default: true },
+      t15Enabled: { type: Boolean, default: true },
+      onStartEnabled: { type: Boolean, default: true },
+      t5Enabled: { type: Boolean, default: false },
+      callAlertMode: { type: Boolean, default: true },
     },
     // Group Communication & Feature Permissions
     chatSettings: {

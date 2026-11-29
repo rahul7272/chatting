@@ -4,10 +4,63 @@ const User = require('../models/User');
 const Student = require('../models/Student');
 const Teacher = require('../models/Teacher');
 const Admin = require('../models/Admin');
+const Group = require('../models/Group');
 
 class FcmService {
   /**
-   * Dispatch a notification to topics and device tokens
+   * Prune dead or unregistered FCM tokens reported by Firebase responses
+   */
+  async _cleanupInvalidTokens(tokens = [], responses = []) {
+    if (!Array.isArray(tokens) || !Array.isArray(responses) || responses.length === 0) return;
+
+    const deadTokens = [];
+    responses.forEach((resp, idx) => {
+      if (!resp || resp.success) return;
+      const code = resp.error?.code || '';
+      if (
+        code === 'messaging/registration-token-not-registered' ||
+        code === 'messaging/invalid-registration-token'
+      ) {
+        if (tokens[idx]) deadTokens.push(tokens[idx]);
+      }
+    });
+
+    if (deadTokens.length === 0) return;
+    await Promise.all([
+      User.updateMany({ fcmTokens: { $in: deadTokens } }, { $pull: { fcmTokens: { $in: deadTokens } } }).catch(() => {}),
+      Student.updateMany({ fcmTokens: { $in: deadTokens } }, { $pull: { fcmTokens: { $in: deadTokens } } }).catch(() => {}),
+      Teacher.updateMany({ fcmTokens: { $in: deadTokens } }, { $pull: { fcmTokens: { $in: deadTokens } } }).catch(() => {}),
+      Admin.updateMany({ fcmTokens: { $in: deadTokens } }, { $pull: { fcmTokens: { $in: deadTokens } } }).catch(() => {}),
+    ]);
+    logger.info(`[FCM] Cleaned up ${deadTokens.length} stale registration token(s).`);
+  }
+
+  /**
+   * Send multicast FCM message safely in chunks of 500 and prune dead tokens
+   */
+  async _sendMulticastInChunks(tokens, messagePayload) {
+    const CHUNK_SIZE = 500;
+    let totalSent = 0;
+
+    for (let i = 0; i < tokens.length; i += CHUNK_SIZE) {
+      const chunk = tokens.slice(i, i + CHUNK_SIZE);
+      try {
+        const response = await admin.messaging().sendEachForMulticast({
+          tokens: chunk,
+          ...messagePayload,
+        });
+        totalSent += response.successCount || 0;
+        await this._cleanupInvalidTokens(chunk, response.responses || []);
+      } catch (multicastErr) {
+        logger.warn(`[FCM Multicast Warning]: ${multicastErr.message}`);
+      }
+    }
+
+    return totalSent;
+  }
+
+  /**
+   * Dispatch a notification cleanly without dual Topic + Multicast overlaps
    */
   async dispatchNotification(notification) {
     try {
@@ -25,47 +78,86 @@ class FcmService {
         excludeUserId,
         groupId,
         groupTitle,
+        classId,
+        classTitle,
         senderId,
         senderName,
+        sentAt,
+        metadata = {},
       } = notification;
 
       const isChatMessage = type === 'CHAT_MESSAGE';
-      const isHighPriority = !isChatMessage && (priority === 'HIGH' || priority === 'URGENT' || type === 'CLASS_ALERT_5M');
-      const channelId = isHighPriority
-        ? 'high_importance_channel'
-        : (isChatMessage ? 'chat_messages_channel' : 'announcements_channel');
+      const isCallAlert =
+        !isChatMessage &&
+        (type === 'CLASS_CALL_15M' ||
+          type === 'CLASS_CALL_START' ||
+          metadata?.callAlert === true ||
+          metadata?.ringtoneAlert === true);
+      const isHighPriority =
+        !isChatMessage &&
+        (isCallAlert ||
+          priority === 'HIGH' ||
+          priority === 'URGENT' ||
+          type === 'CLASS_ALERT_5M');
+
+      const channelId = isCallAlert
+        ? 'class_call_alerts_channel'
+        : isHighPriority
+          ? 'high_importance_channel'
+          : isChatMessage
+            ? 'chat_messages_channel'
+            : 'announcements_channel';
+
+      const resolvedGroupId = (groupId || classId || (Array.isArray(targetGroupIds) && targetGroupIds[0]) || '').toString();
+      const resolvedClassTitle = (classTitle || groupTitle || '').toString();
 
       const payloadData = {
         notificationId: (_id || '').toString(),
         type: type.toString(),
         priority: isChatMessage ? 'STANDARD' : priority.toString(),
+        title: title.toString(),
+        message: message.toString(),
         meetUrl: (meetUrl || '').toString(),
         actionUrl: (actionUrl || meetUrl || '').toString(),
         click_action: 'FLUTTER_NOTIFICATION_CLICK',
-        ...(groupId ? { groupId: groupId.toString() } : {}),
-        ...(groupTitle ? { groupTitle: groupTitle.toString() } : {}),
+        isCallAlert: isCallAlert ? 'true' : 'false',
+        alertWindow: (metadata?.alertWindow || '').toString(),
+        timeoutSeconds: String(metadata?.timeoutSeconds || 45),
+        sentAt: sentAt ? new Date(sentAt).toISOString() : new Date().toISOString(),
+        ...(resolvedGroupId ? { groupId: resolvedGroupId, classId: resolvedGroupId } : {}),
+        ...(resolvedClassTitle ? { groupTitle: resolvedClassTitle, classTitle: resolvedClassTitle } : {}),
         ...(senderId ? { senderId: senderId.toString() } : {}),
         ...(senderName ? { senderName: senderName.toString() } : {}),
       };
 
-      // Construct Android-specific high-priority heads-up payload
+      // For Call Alerts on Android, omit top-level `notification` block so FCM wakes
+      // Flutter's background handler immediately instead of silently drawing a plain banner.
       const messagePayload = {
-        notification: {
-          title: title.toString(),
-          body: message.toString(),
-        },
+        ...(isCallAlert
+          ? {}
+          : {
+              notification: {
+                title: title.toString(),
+                body: message.toString(),
+              },
+            }),
         data: payloadData,
         android: {
           priority: isHighPriority ? 'high' : 'normal',
-          notification: {
-            channelId: channelId,
-            sound: 'default',
-            priority: isHighPriority ? 'max' : 'high',
-            visibility: 'public',
-            clickAction: 'FLUTTER_NOTIFICATION_CLICK',
-            defaultVibrateTimings: true,
-            defaultSound: true,
-          },
+          ...(isCallAlert ? { ttl: 90 * 1000 } : {}),
+          ...(isCallAlert
+            ? {}
+            : {
+                notification: {
+                  channelId: channelId,
+                  sound: 'default',
+                  priority: isHighPriority ? 'max' : 'high',
+                  visibility: 'public',
+                  clickAction: 'FLUTTER_NOTIFICATION_CLICK',
+                  defaultVibrateTimings: true,
+                  defaultSound: true,
+                },
+              }),
         },
         apns: {
           headers: {
@@ -80,49 +172,16 @@ class FcmService {
               sound: 'default',
               badge: 1,
               contentAvailable: true,
+              ...(isCallAlert ? { interruptionLevel: 'time-sensitive' } : {}),
             },
           },
         },
       };
 
       const hasSpecificUsers = Array.isArray(targetUserIds) && targetUserIds.length > 0;
-
-      // Determine Topics (Never broadcast chat messages or specific-user messages to bulk topics)
-      const topics = [];
-      if (!isChatMessage && !hasSpecificUsers) {
-        if (targetAudience === 'ALL') {
-          topics.push('all');
-        } else if (targetAudience === 'STUDENTS') {
-          topics.push('students');
-        } else if (targetAudience === 'TEACHERS') {
-          topics.push('teachers');
-        } else if (targetAudience === 'BATCH_GROUPS' && Array.isArray(targetGroupIds)) {
-          targetGroupIds.forEach((gid) => {
-            topics.push(`batch_${gid.toString()}`);
-          });
-        }
-      }
-
-      // 1. Send to FCM Topics
-      for (const topic of topics) {
-        try {
-          if (admin.apps && admin.apps.length > 0) {
-            await admin.messaging().send({
-              ...messagePayload,
-              topic: topic,
-            });
-            logger.info(`[FCM] Dispatched push to topic: ${topic}`);
-          } else {
-            logger.info(`[FCM Simulated] Broadcasted to topic: ${topic} - "${title}"`);
-          }
-        } catch (topicErr) {
-          logger.warn(`[FCM Topic Warning] Could not send to topic ${topic}: ${topicErr.message}`);
-        }
-      }
-
-      // 2. Collect Registered User Tokens if targeting specific users/batches
-      let tokens = [];
       const excludeFilter = excludeUserId ? { _id: { $ne: excludeUserId } } : {};
+      let tokens = [];
+
       if (hasSpecificUsers) {
         const [students, teachers, users] = await Promise.all([
           Student.find({ _id: { $in: targetUserIds }, ...excludeFilter }).select('fcmTokens').lean(),
@@ -132,37 +191,100 @@ class FcmService {
         students.forEach((s) => (s.fcmTokens || []).forEach((t) => t && tokens.push(t)));
         teachers.forEach((t) => (t.fcmTokens || []).forEach((tok) => tok && tokens.push(tok)));
         users.forEach((u) => (u.fcmTokens || []).forEach((tok) => tok && tokens.push(tok)));
-      } else if (targetAudience === 'BATCH_GROUPS' && targetGroupIds.length > 0) {
-        // Collect tokens from enrolled students and teachers in these batches (excluding sender)
+      } else if (targetAudience === 'BATCH_GROUPS' && Array.isArray(targetGroupIds) && targetGroupIds.length > 0) {
+        // Resolve enrolled student & teacher IDs directly from Group + Student.batchIds + Teacher.assignedBatchIds
+        const targetGroups = await Group.find({ _id: { $in: targetGroupIds } })
+          .select('studentIds teacherIds teacherId')
+          .lean();
+
+        const groupMemberStudentIds = [];
+        const groupMemberTeacherIds = [];
+        targetGroups.forEach((g) => {
+          (g.studentIds || []).forEach((id) => id && groupMemberStudentIds.push(id));
+          (g.teacherIds || []).forEach((id) => id && groupMemberTeacherIds.push(id));
+          if (g.teacherId) groupMemberTeacherIds.push(g.teacherId);
+        });
+
+        const studentQuery = {
+          isActive: { $ne: false },
+          status: { $ne: 'Left' },
+          ...excludeFilter,
+          $or: [
+            { batchIds: { $in: targetGroupIds } },
+            ...(groupMemberStudentIds.length > 0 ? [{ _id: { $in: groupMemberStudentIds } }] : []),
+          ],
+        };
+        const teacherQuery = {
+          isActive: { $ne: false },
+          status: { $ne: 'Left' },
+          ...excludeFilter,
+          $or: [
+            { assignedBatchIds: { $in: targetGroupIds } },
+            ...(groupMemberTeacherIds.length > 0 ? [{ _id: { $in: groupMemberTeacherIds } }] : []),
+          ],
+        };
+
         const [students, teachers] = await Promise.all([
-          Student.find({ batchIds: { $in: targetGroupIds }, isActive: true, ...excludeFilter }).select('fcmTokens').lean(),
-          Teacher.find({ assignedBatchIds: { $in: targetGroupIds }, isActive: true, ...excludeFilter }).select('fcmTokens').lean(),
+          Student.find(studentQuery).select('fcmTokens').lean(),
+          Teacher.find(teacherQuery).select('fcmTokens').lean(),
         ]);
         students.forEach((s) => (s.fcmTokens || []).forEach((t) => t && tokens.push(t)));
         teachers.forEach((t) => (t.fcmTokens || []).forEach((tok) => tok && tokens.push(tok)));
       } else if (targetAudience === 'STUDENTS') {
-        const students = await Student.find({ isActive: true, ...excludeFilter }).select('fcmTokens').lean();
+        const students = await Student.find({ isActive: { $ne: false }, status: { $ne: 'Left' }, ...excludeFilter })
+          .select('fcmTokens')
+          .lean();
         students.forEach((s) => (s.fcmTokens || []).forEach((t) => t && tokens.push(t)));
       } else if (targetAudience === 'TEACHERS') {
-        const teachers = await Teacher.find({ isActive: true, ...excludeFilter }).select('fcmTokens').lean();
+        const teachers = await Teacher.find({ isActive: { $ne: false }, status: { $ne: 'Left' }, ...excludeFilter })
+          .select('fcmTokens')
+          .lean();
         teachers.forEach((t) => (t.fcmTokens || []).forEach((tok) => tok && tokens.push(tok)));
       } else {
-        const users = await User.find({ isActive: true, ...excludeFilter }).select('fcmTokens').lean();
+        const [users, students, teachers] = await Promise.all([
+          User.find({ isActive: { $ne: false }, ...excludeFilter }).select('fcmTokens').lean(),
+          Student.find({ isActive: { $ne: false }, status: { $ne: 'Left' }, ...excludeFilter }).select('fcmTokens').lean(),
+          Teacher.find({ isActive: { $ne: false }, status: { $ne: 'Left' }, ...excludeFilter }).select('fcmTokens').lean(),
+        ]);
         users.forEach((u) => (u.fcmTokens || []).forEach((tok) => tok && tokens.push(tok)));
+        students.forEach((s) => (s.fcmTokens || []).forEach((t) => t && tokens.push(t)));
+        teachers.forEach((t) => (t.fcmTokens || []).forEach((tok) => tok && tokens.push(tok)));
       }
 
       // Deduplicate tokens
       tokens = [...new Set(tokens)].filter((t) => typeof t === 'string' && t.length > 10);
 
-      if (tokens.length > 0 && admin.apps && admin.apps.length > 0) {
+      // Deliver via deduplicated token multicast (never ALSO send topic push to avoid 2x duplicates)
+      if (tokens.length > 0) {
+        if (admin.apps && admin.apps.length > 0) {
+          const sentCount = await this._sendMulticastInChunks(tokens, messagePayload);
+          logger.info(`[FCM Multicast] Sent ${type} to ${sentCount} of ${tokens.length} device(s).`);
+        } else {
+          logger.info(`[FCM Simulated] Multicast ${type} -> ${tokens.length} device(s): "${title}"`);
+        }
+        return;
+      }
+
+      // Fallback ONLY when zero token registrations exist and audience is a broad topic (never for batch/user targets)
+      if (!isChatMessage && !hasSpecificUsers && targetAudience !== 'BATCH_GROUPS' && !excludeUserId) {
+        const fallbackTopic =
+          targetAudience === 'STUDENTS'
+            ? 'students'
+            : targetAudience === 'TEACHERS'
+              ? 'teachers'
+              : 'all';
         try {
-          const response = await admin.messaging().sendEachForMulticast({
-            tokens: tokens,
-            ...messagePayload,
-          });
-          logger.info(`[FCM Multicast] Sent to ${response.successCount} of ${tokens.length} devices.`);
-        } catch (multicastErr) {
-          logger.warn(`[FCM Multicast Warning]: ${multicastErr.message}`);
+          if (admin.apps && admin.apps.length > 0) {
+            await admin.messaging().send({
+              ...messagePayload,
+              topic: fallbackTopic,
+            });
+            logger.info(`[FCM] Fallback topic push dispatched to topic: ${fallbackTopic}`);
+          } else {
+            logger.info(`[FCM Simulated] Fallback topic push: ${fallbackTopic} - "${title}"`);
+          }
+        } catch (topicErr) {
+          logger.warn(`[FCM Topic Warning] Could not send to topic ${fallbackTopic}: ${topicErr.message}`);
         }
       }
     } catch (err) {
@@ -171,31 +293,44 @@ class FcmService {
   }
 
   /**
-   * Save device token and subscribe to default topics
+   * Save device token exclusively for the signed-in account and subscribe to default topics
    */
   async registerToken(userId, role, token) {
     if (!token || typeof token !== 'string') return;
+    const cleanToken = token.trim();
+    if (!cleanToken) return;
     initFirebase();
 
     try {
       if (userId) {
+        // Ensure the physical device token is detached from any previous account on this device
         await Promise.all([
-          User.findByIdAndUpdate(userId, { $addToSet: { fcmTokens: token } }).catch(() => {}),
-          Student.findByIdAndUpdate(userId, { $addToSet: { fcmTokens: token } }).catch(() => {}),
-          Teacher.findByIdAndUpdate(userId, { $addToSet: { fcmTokens: token } }).catch(() => {}),
-          Admin.findByIdAndUpdate(userId, { $addToSet: { fcmTokens: token } }).catch(() => {}),
+          User.updateMany({ _id: { $ne: userId }, fcmTokens: cleanToken }, { $pull: { fcmTokens: cleanToken } }).catch(() => {}),
+          Student.updateMany({ _id: { $ne: userId }, fcmTokens: cleanToken }, { $pull: { fcmTokens: cleanToken } }).catch(() => {}),
+          Teacher.updateMany({ _id: { $ne: userId }, fcmTokens: cleanToken }, { $pull: { fcmTokens: cleanToken } }).catch(() => {}),
+          Admin.updateMany({ _id: { $ne: userId }, fcmTokens: cleanToken }, { $pull: { fcmTokens: cleanToken } }).catch(() => {}),
+        ]);
+
+        await Promise.all([
+          User.findByIdAndUpdate(userId, { $addToSet: { fcmTokens: cleanToken } }).catch(() => {}),
+          Student.findByIdAndUpdate(userId, { $addToSet: { fcmTokens: cleanToken } }).catch(() => {}),
+          Teacher.findByIdAndUpdate(userId, { $addToSet: { fcmTokens: cleanToken } }).catch(() => {}),
+          Admin.findByIdAndUpdate(userId, { $addToSet: { fcmTokens: cleanToken } }).catch(() => {}),
         ]);
       }
 
-      // Subscribe token to topics if Firebase is active
+      // Subscribe token to role topics for fallback topic compatibility
       if (admin.apps && admin.apps.length > 0) {
-        await admin.messaging().subscribeToTopic([token], 'all').catch(() => {});
-        if (role === 'STUDENT') {
-          await admin.messaging().subscribeToTopic([token], 'students').catch(() => {});
-        } else if (role === 'TEACHER') {
-          await admin.messaging().subscribeToTopic([token], 'teachers').catch(() => {});
+        await admin.messaging().subscribeToTopic([cleanToken], 'all').catch(() => {});
+        const upperRole = (role || '').toUpperCase();
+        if (upperRole === 'STUDENT') {
+          await admin.messaging().subscribeToTopic([cleanToken], 'students').catch(() => {});
+          await admin.messaging().unsubscribeFromTopic([cleanToken], 'teachers').catch(() => {});
+        } else if (upperRole === 'TEACHER') {
+          await admin.messaging().subscribeToTopic([cleanToken], 'teachers').catch(() => {});
+          await admin.messaging().unsubscribeFromTopic([cleanToken], 'students').catch(() => {});
         }
-        logger.info(`[FCM] Device token registered and subscribed to topics for user: ${userId || 'anonymous'}`);
+        logger.info(`[FCM] Device token registered for user: ${userId || 'anonymous'}`);
       }
     } catch (e) {
       logger.warn(`[FCM Token Registration Warning]: ${e.message}`);

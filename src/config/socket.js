@@ -201,9 +201,9 @@ const broadcast = (event, data, targetGroupId = null) => {
     try {
       if (targetGroupId) {
         io.to(`group:${targetGroupId}`).emit(event, data);
+      } else {
+        io.emit(event, { data, groupId: null });
       }
-      // Also emit globally for admin dashboard / batch overview
-      io.emit(event, { data, groupId: targetGroupId });
     } catch (e) {
       console.warn('[Socket.IO Broadcast Error]:', e.message);
     }
@@ -218,11 +218,14 @@ const broadcast = (event, data, targetGroupId = null) => {
         const hasRooms = client.rooms && client.rooms.size > 0;
         const inTargetRoom = targetStr && client.rooms && client.rooms.has(targetStr);
         const matchesGroupId = targetStr && client.groupId === targetStr;
-        const isGlobalListener = !hasRooms && !client.groupId;
+        const clientRole = (client.userRole || '').toUpperCase();
+        // Authenticated mobile members must NEVER receive out-of-room batch events as global listeners
+        const isMobileMember = clientRole === 'STUDENT' || clientRole === 'TEACHER';
+        const isGlobalListener = !hasRooms && !client.groupId && !isMobileMember;
 
         // Deliver if:
-        // 1. targetGroupId is null (global event like batch create/archive)
-        // 2. client is listening globally (admin console or dashboard)
+        // 1. targetGroupId is null (global academy event)
+        // 2. client is listening globally (admin panel console)
         // 3. client has joined this specific target room
         if (!targetStr || isGlobalListener || inTargetRoom || matchesGroupId) {
           try {
