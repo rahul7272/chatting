@@ -519,7 +519,7 @@ test('9. group.controller sendAnnouncement persists Notification and dispatches 
 
 test('10. FirebaseConfig hides privateKey on Admin/Public serializers & hot-reloads Firebase from MongoDB doc', async () => {
   const FirebaseConfig = require('../src/models/FirebaseConfig');
-  const { reloadFirebaseFromConfig, getFirebaseStatus } = require('../src/config/firebase');
+  const { reloadFirebaseFromConfig, getFirebaseStatus, _extractClientFromGoogleServices } = require('../src/config/firebase');
   const firebaseConfigController = require('../src/controllers/firebaseConfig.controller');
 
   const sampleDoc = {
@@ -538,6 +538,7 @@ test('10. FirebaseConfig hides privateKey on Admin/Public serializers & hot-relo
       messagingSenderId: '9988776655',
       storageBucket: 'dynamic-db-proj-123.firebasestorage.app',
       authDomain: 'dynamic-db-proj-123.firebaseapp.com',
+      webClientId: '9988776655-webclient.apps.googleusercontent.com',
       android: { apiKey: 'AIzaAndroidTest', appId: '1:9988776655:android:abc', packageName: 'com.example.chatting' },
       ios: { apiKey: 'AIzaIosTest', appId: '1:9988776655:ios:def', bundleId: 'com.example.chatting' },
       web: { apiKey: 'AIzaWebTest', appId: '1:9988776655:web:ghi' },
@@ -551,13 +552,32 @@ test('10. FirebaseConfig hides privateKey on Admin/Public serializers & hot-relo
   assert.equal(safeAdmin.serviceAccount.privateKey, undefined);
   assert.ok(!JSON.stringify(safeAdmin).includes('SECRET_SHOULD_NOT_LEAK'));
 
-  // Public payload exposes zero serviceAccount details
+  // Public payload exposes zero serviceAccount details while keeping dynamic webClientId
   const publicJson = FirebaseConfig.toPublicClientJson(sampleDoc);
   assert.equal(publicJson.configured, true);
   assert.equal(publicJson.serviceAccount, undefined);
   assert.equal(publicJson.clientConfig.projectId, 'dynamic-db-proj-123');
+  assert.equal(publicJson.clientConfig.webClientId, '9988776655-webclient.apps.googleusercontent.com');
   assert.equal(publicJson.clientConfig.android.apiKey, 'AIzaAndroidTest');
   assert.ok(!JSON.stringify(publicJson).includes('firebase-admin@dynamic-db-proj-123'));
+
+  // _extractClientFromGoogleServices extracts type-3 Web Client ID cleanly
+  const extracted = _extractClientFromGoogleServices({
+    project_info: { project_id: 'dynamic-db-proj-123', project_number: '9988776655' },
+    client: [
+      {
+        client_info: {
+          mobilesdk_app_id: '1:9988776655:android:abc',
+          android_client_info: { package_name: 'com.example.chatting' },
+        },
+        oauth_client: [
+          { client_id: '9988776655-webclient.apps.googleusercontent.com', client_type: 3 },
+        ],
+        api_key: [{ current_key: 'AIzaAndroidTest' }],
+      },
+    ],
+  });
+  assert.equal(extracted.webClientId, '9988776655-webclient.apps.googleusercontent.com');
 
   // Public HTTP controller returns zero secrets when reading cached doc via getPublicClientConfig (readyState != 1 safe fallback)
   const origGetSingleton = FirebaseConfig.getSingleton;

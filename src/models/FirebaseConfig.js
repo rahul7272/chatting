@@ -39,6 +39,7 @@ const ClientConfigSchema = new mongoose.Schema(
     messagingSenderId: { type: String, default: '', trim: true },
     storageBucket: { type: String, default: '', trim: true },
     authDomain: { type: String, default: '', trim: true },
+    webClientId: { type: String, default: '', trim: true },
     android: { type: PlatformAppSchema, default: () => ({}) },
     ios: { type: PlatformAppSchema, default: () => ({}) },
     web: { type: PlatformAppSchema, default: () => ({}) },
@@ -102,6 +103,7 @@ FirebaseConfigSchema.statics.toSafeAdminJson = function (doc) {
         messagingSenderId: '',
         storageBucket: '',
         authDomain: '',
+        webClientId: '',
         android: { apiKey: '', appId: '', packageName: '' },
         ios: { apiKey: '', appId: '', bundleId: '' },
         web: { apiKey: '', appId: '', authDomain: '', measurementId: '' },
@@ -136,6 +138,7 @@ FirebaseConfigSchema.statics.toSafeAdminJson = function (doc) {
       messagingSenderId: cc.messagingSenderId || '',
       storageBucket: cc.storageBucket || '',
       authDomain: cc.authDomain || (cc.projectId ? `${cc.projectId}.firebaseapp.com` : ''),
+      webClientId: cc.webClientId || '',
       android: {
         apiKey: cc.android?.apiKey || '',
         appId: cc.android?.appId || '',
@@ -180,6 +183,7 @@ FirebaseConfigSchema.statics.toPublicClientJson = function (doc) {
       messagingSenderId,
       storageBucket: cc.storageBucket || (projectId ? `${projectId}.firebasestorage.app` : ''),
       authDomain: cc.authDomain || (projectId ? `${projectId}.firebaseapp.com` : ''),
+      webClientId: (cc.webClientId || '').trim(),
       android: {
         apiKey: cc.android?.apiKey || '',
         appId: cc.android?.appId || '',

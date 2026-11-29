@@ -179,6 +179,48 @@ const _findServiceAccountFile = (preferredProjectId = null) => {
   return validMetas.length > 0 ? validMetas[0].path : null;
 };
 
+const _extractWebClientId = (primary, clients = []) => {
+  const findType3 = (list) =>
+    (Array.isArray(list) ? list : []).find((o) => Number(o?.client_type) === 3 && o?.client_id)?.client_id || '';
+
+  return (
+    findType3(primary?.oauth_client) ||
+    findType3(primary?.services?.appinvite_service?.other_platform_oauth_client) ||
+    clients.map((c) => findType3(c?.oauth_client) || findType3(c?.services?.appinvite_service?.other_platform_oauth_client)).find(Boolean) ||
+    ''
+  ).trim();
+};
+
+const _extractClientFromGoogleServices = (gsObj, preferredPackage = 'com.example.chatting') => {
+  if (!gsObj || typeof gsObj !== 'object') return null;
+  const pi = gsObj.project_info || {};
+  const clients = Array.isArray(gsObj.client) ? gsObj.client : [];
+  const primary =
+    (preferredPackage
+      ? clients.find((c) => c?.client_info?.android_client_info?.package_name === preferredPackage)
+      : null) ||
+    clients.find((c) => c?.client_info?.android_client_info?.package_name === 'com.example.chatting') ||
+    clients[0];
+
+  const projectId = (pi.project_id || '').trim();
+  const webClientId = _extractWebClientId(primary, clients);
+  return {
+    ...(projectId ? { projectId, authDomain: `${projectId}.firebaseapp.com` } : {}),
+    ...(pi.project_number ? { messagingSenderId: String(pi.project_number).trim() } : {}),
+    ...(pi.storage_bucket ? { storageBucket: String(pi.storage_bucket).trim() } : {}),
+    ...(webClientId ? { webClientId } : {}),
+    ...(primary
+      ? {
+          android: {
+            apiKey: (primary?.api_key?.[0]?.current_key || '').trim(),
+            appId: (primary?.client_info?.mobilesdk_app_id || '').trim(),
+            packageName: (primary?.client_info?.android_client_info?.package_name || '').trim(),
+          },
+        }
+      : {}),
+  };
+};
+
 /**
  * Extracts initial client config from existing project files solely for first-time DB migration.
  */
@@ -188,6 +230,7 @@ const _readLegacyClientConfigForMigration = () => {
     messagingSenderId: '',
     storageBucket: '',
     authDomain: '',
+    webClientId: '',
     android: { apiKey: '', appId: '', packageName: '' },
     ios: { apiKey: '', appId: '', bundleId: '' },
     web: { apiKey: '', appId: '', authDomain: '', measurementId: '' },
@@ -197,22 +240,16 @@ const _readLegacyClientConfigForMigration = () => {
     const gsPath = path.resolve(__dirname, '../../../android/app/google-services.json');
     if (fs.existsSync(gsPath)) {
       const gs = JSON.parse(fs.readFileSync(gsPath, 'utf8'));
-      const pi = gs?.project_info || {};
-      result.projectId = (pi.project_id || '').trim();
-      result.messagingSenderId = (pi.project_number || '').trim();
-      result.storageBucket = (pi.storage_bucket || '').trim();
-      result.authDomain = result.projectId ? `${result.projectId}.firebaseapp.com` : '';
-
-      const clients = Array.isArray(gs?.client) ? gs.client : [];
-      const primary =
-        clients.find((c) => c?.client_info?.android_client_info?.package_name === 'com.example.chatting') ||
-        clients[0];
-      if (primary) {
-        result.android = {
-          apiKey: primary?.api_key?.[0]?.current_key || '',
-          appId: primary?.client_info?.mobilesdk_app_id || '',
-          packageName: primary?.client_info?.android_client_info?.package_name || '',
-        };
+      const extracted = _extractClientFromGoogleServices(gs);
+      if (extracted) {
+        result.projectId = extracted.projectId || '';
+        result.messagingSenderId = extracted.messagingSenderId || '';
+        result.storageBucket = extracted.storageBucket || '';
+        result.authDomain = extracted.authDomain || '';
+        result.webClientId = extracted.webClientId || '';
+        if (extracted.android) {
+          result.android = extracted.android;
+        }
       }
     }
   } catch (_) {}
@@ -426,6 +463,17 @@ const loadFirebaseConfigFromDb = async ({ seedIfEmpty = true } = {}) => {
     }
   }
 
+  if (doc && !doc?.clientConfig?.webClientId && doc?.clientConfig?.projectId) {
+    const legacyCfg = _readLegacyClientConfigForMigration();
+    if (legacyCfg.webClientId && legacyCfg.projectId === doc.clientConfig.projectId) {
+      doc = await FirebaseConfig.findOneAndUpdate(
+        { key: 'global' },
+        { $set: { 'clientConfig.webClientId': legacyCfg.webClientId } },
+        { new: true }
+      ).lean();
+    }
+  }
+
   if (doc) {
     await reloadFirebaseFromConfig(doc);
   }
@@ -528,6 +576,7 @@ module.exports = {
   isFirebaseServiceAccountConfigured,
   getFirebaseStatus,
   _normalizeServiceAccount,
+  _extractClientFromGoogleServices,
   _resolveClientProjectConfig,
   _loadServiceAccountFromEnv,
   _findServiceAccountFile,

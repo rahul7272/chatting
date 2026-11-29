@@ -6,6 +6,7 @@ const {
   reloadFirebaseFromConfig,
   getFirebaseStatus,
   _normalizeServiceAccount,
+  _extractClientFromGoogleServices,
 } = require('../config/firebase');
 const { broadcast } = require('../config/socket');
 const { successResponse, errorResponse } = require('../utils/response');
@@ -27,32 +28,6 @@ const _parseJsonInput = (raw, label) => {
   }
   return null;
 };
-
-const _extractClientFromGoogleServices = (gsObj) => {
-  if (!gsObj || typeof gsObj !== 'object') return null;
-  const pi = gsObj.project_info || {};
-  const clients = Array.isArray(gsObj.client) ? gsObj.client : [];
-  const primary =
-    clients.find((c) => c?.client_info?.android_client_info?.package_name === 'com.example.chatting') ||
-    clients[0];
-
-  const projectId = (pi.project_id || '').trim();
-  return {
-    ...(projectId ? { projectId, authDomain: `${projectId}.firebaseapp.com` } : {}),
-    ...(pi.project_number ? { messagingSenderId: String(pi.project_number).trim() } : {}),
-    ...(pi.storage_bucket ? { storageBucket: String(pi.storage_bucket).trim() } : {}),
-    ...(primary
-      ? {
-          android: {
-            apiKey: (primary?.api_key?.[0]?.current_key || '').trim(),
-            appId: (primary?.client_info?.mobilesdk_app_id || '').trim(),
-            packageName: (primary?.client_info?.android_client_info?.package_name || '').trim(),
-          },
-        }
-      : {}),
-  };
-};
-
 /**
  * Public Firebase mobile/web client SDK configuration (strictly zero secrets).
  * GET /api/v1/app/firebase-config
@@ -108,7 +83,8 @@ const updateAdminFirebaseConfig = async (req, res, next) => {
 
     const parsedSaJson = _parseJsonInput(req.body?.serviceAccountJson, 'Service Account JSON');
     const parsedGsJson = _parseJsonInput(req.body?.googleServicesJson, 'google-services.json');
-    const gsExtracted = _extractClientFromGoogleServices(parsedGsJson) || {};
+    const gsExtracted =
+      _extractClientFromGoogleServices(parsedGsJson, req.body?.clientConfig?.android?.packageName) || {};
 
     const incomingSa = req.body?.serviceAccount || {};
     const incomingCc = req.body?.clientConfig || {};
@@ -145,6 +121,7 @@ const updateAdminFirebaseConfig = async (req, res, next) => {
       ).trim(),
       storageBucket: nextStorageBucket,
       authDomain: nextAuthDomain,
+      webClientId: (incomingCc.webClientId ?? gsExtracted.webClientId ?? existingCc.webClientId ?? '').trim(),
       android: {
         apiKey: (incomingCc.android?.apiKey ?? gsExtracted.android?.apiKey ?? existingCc.android?.apiKey ?? '').trim(),
         appId: (incomingCc.android?.appId ?? gsExtracted.android?.appId ?? existingCc.android?.appId ?? '').trim(),
