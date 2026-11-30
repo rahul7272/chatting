@@ -220,32 +220,42 @@ const processSyncBatch = async (req, res) => {
       }
     }
 
-    // Optional delta updates pull in the same round-trip
+    // Optional delta updates pull in the same round-trip (bounded parallel batches of 8)
     const deltaUpdates = {};
     if (deltas && typeof deltas === 'object' && !Array.isArray(deltas)) {
-      const entries = Object.entries(deltas).slice(0, 50);
-      for (const [gid, afterCursor] of entries) {
-        if (!gid || !mongoose.Types.ObjectId.isValid(gid) || !afterCursor) continue;
-        try {
-          const group = await Group.findById(gid).select('teacherId teacherIds teacherName studentIds members').lean();
-          if (!group) continue;
-          if (!chatService.isUserMemberOfGroup(group, userId, actorContext.role, actorContext.name)) {
-            continue;
-          }
-          const deltaRes = await chatService.fetchHistory(gid, {
-            after: afterCursor,
-            limit: 200,
-            userId,
-          });
-          deltaUpdates[gid] = {
-            messages: deltaRes.messages,
-            deletedIds: deltaRes.deletedIds || [],
-            hasMore: deltaRes.pagination?.hasMore || false,
-            serverTimestamp: deltaRes.serverTimestamp,
-          };
-        } catch (deltaErr) {
-          logger.warn(`[Sync Delta Pull Warning] group=${gid}: ${deltaErr.message}`);
-        }
+      const entries = Object.entries(deltas)
+        .filter(([gid, afterCursor]) => gid && mongoose.Types.ObjectId.isValid(gid) && afterCursor)
+        .slice(0, 50);
+
+      const BATCH_SIZE = 8;
+      for (let i = 0; i < entries.length; i += BATCH_SIZE) {
+        const slice = entries.slice(i, i + BATCH_SIZE);
+        await Promise.all(
+          slice.map(async ([gid, afterCursor]) => {
+            try {
+              const group = await Group.findById(gid)
+                .select('teacherId teacherIds teacherName studentIds members')
+                .lean();
+              if (!group) return;
+              if (!chatService.isUserMemberOfGroup(group, userId, actorContext.role, actorContext.name)) {
+                return;
+              }
+              const deltaRes = await chatService.fetchHistory(gid, {
+                after: afterCursor,
+                limit: 100,
+                userId,
+              });
+              deltaUpdates[gid] = {
+                messages: deltaRes.messages,
+                deletedIds: deltaRes.deletedIds || [],
+                hasMore: deltaRes.pagination?.hasMore || false,
+                serverTimestamp: deltaRes.serverTimestamp,
+              };
+            } catch (deltaErr) {
+              logger.warn(`[Sync Delta Pull Warning] group=${gid}: ${deltaErr.message}`);
+            }
+          })
+        );
       }
     }
 

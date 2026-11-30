@@ -2,6 +2,7 @@ const { successResponse, errorResponse } = require('../utils/response');
 const statusCodes = require('../constants/statusCodes');
 const jwtHelper = require('../utils/jwtHelper');
 const Student = require('../models/Student');
+const Teacher = require('../models/Teacher');
 const env = require('../config/env');
 const { verifyFirebaseIdToken } = require('../config/firebase');
 const otpService = require('../services/otp.service');
@@ -16,6 +17,54 @@ const {
 } = require('../utils/userLocator');
 
 const ALLOWED_LOGIN_ROLES = new Set(['STUDENT', 'TEACHER']);
+
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+const checkTeacherRegistrationConflicts = async ({ cleanPhone, cleanEmail }) => {
+  const existingByPhone = await findAccountByPhone(cleanPhone, 'TEACHER');
+  if (existingByPhone && existingByPhone.account) {
+    if (existingByPhone.account.approvalStatus === 'PENDING') {
+      return {
+        status: statusCodes.CONFLICT,
+        message: 'A faculty registration with this mobile number is already pending academy administrator approval.',
+      };
+    }
+    if (existingByPhone.account.status === 'Active' && existingByPhone.account.isActive !== false) {
+      return {
+        status: statusCodes.CONFLICT,
+        message: 'A faculty account already exists for this mobile number. Please switch to Sign In.',
+      };
+    }
+    return {
+      status: statusCodes.FORBIDDEN,
+      message: 'A faculty profile with this mobile number is currently inactive or closed. Please contact your academy administrator.',
+    };
+  }
+
+  if (cleanEmail) {
+    const existingByEmail = await findAccountByEmail(cleanEmail, 'TEACHER');
+    if (existingByEmail && existingByEmail.account) {
+      if (existingByEmail.account.approvalStatus === 'PENDING') {
+        return {
+          status: statusCodes.CONFLICT,
+          message: 'A faculty registration with this email is already pending academy administrator approval.',
+        };
+      }
+      if (existingByEmail.account.status === 'Active' && existingByEmail.account.isActive !== false) {
+        return {
+          status: statusCodes.CONFLICT,
+          message: 'A faculty account already exists for this email address. Please switch to Sign In.',
+        };
+      }
+      return {
+        status: statusCodes.FORBIDDEN,
+        message: 'A faculty profile with this email address is currently inactive or closed. Please contact your academy administrator.',
+      };
+    }
+  }
+
+  return null;
+};
 
 const parseLoginRole = (role) => {
   const normalized = (role || 'STUDENT').toString().trim().toUpperCase();
@@ -433,10 +482,190 @@ const logout = async (req, res, next) => {
   }
 };
 
+// Request OTP for Teacher Self-Registration (requires OTP verification before Pending Admin Approval)
+const requestTeacherRegistrationOtp = async (req, res, next) => {
+  try {
+    const { phoneNumber, email, delivery } = req.body || {};
+    if (!phoneNumber || !String(phoneNumber).trim()) {
+      return errorResponse(res, 'Mobile number is required.', statusCodes.BAD_REQUEST);
+    }
+
+    const cleanPhone = String(phoneNumber).trim();
+    const canonicalPhone = normalizeCanonicalPhone(cleanPhone);
+    if (!canonicalPhone || canonicalPhone.length < 10) {
+      return errorResponse(res, 'Please enter a valid 10-digit mobile number.', statusCodes.BAD_REQUEST);
+    }
+
+    const cleanEmail = email ? String(email).toLowerCase().trim() : '';
+    if (cleanEmail && !EMAIL_PATTERN.test(cleanEmail)) {
+      return errorResponse(res, 'Please enter a valid email address.', statusCodes.BAD_REQUEST);
+    }
+
+    const conflict = await checkTeacherRegistrationConflicts({ cleanPhone, cleanEmail });
+    if (conflict) {
+      return errorResponse(res, conflict.message, conflict.status);
+    }
+
+    if (delivery === 'firebase') {
+      return successResponse(
+        res,
+        {
+          phoneNumber: cleanPhone,
+          normalizedPhone: canonicalPhone,
+          sent: true,
+          delivery: 'firebase',
+        },
+        'Phone verification authorized. Complete SMS verification via Firebase.'
+      );
+    }
+
+    const dispatch = await otpService.createAndDispatchOtp({
+      phoneNumber: cleanPhone,
+      role: 'TEACHER_REGISTER',
+    });
+
+    return successResponse(
+      res,
+      {
+        phoneNumber: cleanPhone,
+        normalizedPhone: dispatch.normalizedPhone,
+        sent: true,
+        expiresInSeconds: dispatch.expiresInSeconds,
+        resendCooldownSeconds: dispatch.resendCooldownSeconds,
+      },
+      'Verification code sent for faculty registration.'
+    );
+  } catch (err) {
+    if (err.statusCode) {
+      return errorResponse(res, err.message, err.statusCode);
+    }
+    next(err);
+  }
+};
+
+// Complete Teacher Registration after OTP verification (Pending Admin Approval)
+const registerTeacher = async (req, res, next) => {
+  try {
+    const {
+      name,
+      phoneNumber,
+      email,
+      otp,
+      firebaseIdToken,
+      instruments,
+      qualification,
+      experienceYears,
+      city,
+      state,
+      bio,
+    } = req.body || {};
+
+    const cleanName = typeof name === 'string' ? name.trim() : '';
+    if (cleanName.length < 2) {
+      return errorResponse(res, 'Teacher full name (at least 2 characters) is required.', statusCodes.BAD_REQUEST);
+    }
+
+    const cleanPhone = phoneNumber ? String(phoneNumber).trim() : '';
+    const canonicalPhone = normalizeCanonicalPhone(cleanPhone);
+    if (!canonicalPhone || canonicalPhone.length < 10) {
+      return errorResponse(res, 'Please enter a valid 10-digit mobile number.', statusCodes.BAD_REQUEST);
+    }
+
+    const cleanEmail = typeof email === 'string' ? email.toLowerCase().trim() : '';
+    if (!cleanEmail || !EMAIL_PATTERN.test(cleanEmail)) {
+      return errorResponse(res, 'A valid email address is required.', statusCodes.BAD_REQUEST);
+    }
+
+    if (!otp && !firebaseIdToken) {
+      return errorResponse(res, 'Phone verification code is required.', statusCodes.BAD_REQUEST);
+    }
+
+    await otpService.verifyOtpChallenge({
+      phoneNumber: cleanPhone,
+      role: 'TEACHER_REGISTER',
+      otp,
+      firebaseIdToken,
+    });
+
+    const conflict = await checkTeacherRegistrationConflicts({ cleanPhone, cleanEmail });
+    if (conflict) {
+      return errorResponse(res, conflict.message, conflict.status);
+    }
+
+    const parsedInstruments = Array.isArray(instruments)
+      ? instruments.map((item) => String(item).trim()).filter(Boolean)
+      : typeof instruments === 'string'
+        ? instruments.split(',').map((s) => s.trim()).filter(Boolean)
+        : [];
+
+    const expNumber = Number(experienceYears);
+    const sanitizedExperience = Number.isFinite(expNumber) && expNumber >= 0 ? Math.min(expNumber, 70) : 0;
+
+    let teacher;
+    try {
+      teacher = await Teacher.create({
+        name: cleanName,
+        phoneNumber: canonicalPhone.length === 10 ? `+91 ${canonicalPhone}` : cleanPhone,
+        normalizedPhone: canonicalPhone,
+        email: cleanEmail,
+        instruments: parsedInstruments,
+        qualification: typeof qualification === 'string' ? qualification.trim() : '',
+        experienceYears: sanitizedExperience,
+        city: typeof city === 'string' ? city.trim() : '',
+        state: typeof state === 'string' ? state.trim() : '',
+        bio: typeof bio === 'string' ? bio.trim() : '',
+        status: 'Inactive',
+        isActive: false,
+        approvalStatus: 'PENDING',
+        registrationSource: 'SELF_SIGNUP',
+      });
+    } catch (createErr) {
+      if (createErr && createErr.code === 11000) {
+        return errorResponse(
+          res,
+          'A faculty profile or application with this phone number or email already exists.',
+          statusCodes.CONFLICT
+        );
+      }
+      throw createErr;
+    }
+
+    return successResponse(
+      res,
+      {
+        teacher: {
+          _id: teacher._id,
+          id: teacher._id,
+          name: teacher.name,
+          phoneNumber: teacher.phoneNumber,
+          email: teacher.email,
+          instruments: teacher.instruments,
+          qualification: teacher.qualification,
+          experienceYears: teacher.experienceYears,
+          city: teacher.city,
+          state: teacher.state,
+          status: teacher.status,
+          approvalStatus: teacher.approvalStatus,
+        },
+        approvalPending: true,
+      },
+      'Faculty registration submitted. Pending academy administrator approval.',
+      statusCodes.CREATED
+    );
+  } catch (err) {
+    if (err.statusCode) {
+      return errorResponse(res, err.message, err.statusCode);
+    }
+    next(err);
+  }
+};
+
 module.exports = {
   requestOtp,
   verifyOtp,
   googleAuth,
+  requestTeacherRegistrationOtp,
+  registerTeacher,
   getMe,
   refreshToken,
   logout,

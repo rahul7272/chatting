@@ -5,7 +5,8 @@ const Group = require('../models/Group');
 const User = require('../models/User');
 const Student = require('../models/Student');
 const Teacher = require('../models/Teacher');
-const { broadcast } = require('../config/socket');
+const Admin = require('../models/Admin');
+const { broadcast, broadcastToUsers } = require('../config/socket');
 const socketEvents = require('../constants/socketEvents');
 const fcmService = require('./fcm.service');
 const logger = require('../utils/logger');
@@ -45,7 +46,7 @@ class ChatService {
   }
 
   /**
-   * Resolves unified user details across Student, Teacher, and User collections
+   * Resolves unified user details across Student, Teacher, Admin, and User collections
    */
   async resolveUserDetails(userId, fallbackName = '', fallbackAvatar = '', fallbackRole = '') {
     let name = fallbackName || '';
@@ -57,31 +58,33 @@ class ChatService {
     const idStr = (userId || '').toString().trim();
     if (idStr && mongoose.Types.ObjectId.isValid(idStr)) {
       try {
-        const [student, teacher, user] = await Promise.all([
+        const [student, teacher, user, adminDoc] = await Promise.all([
           Student.findById(idStr).select('name avatar avatarUrl role enrollmentNo studentLevel').lean().catch(() => null),
           Teacher.findById(idStr).select('name avatar avatarUrl role instruments').lean().catch(() => null),
           User.findById(idStr).select('name avatar avatarUrl role studentLevel').lean().catch(() => null),
+          Admin.findById(idStr).select('name avatarUrl role').lean().catch(() => null),
         ]);
 
-        const found = student || teacher || user;
+        const found = student || teacher || user || adminDoc;
         if (found) {
           name = found.name || name;
           avatarUrl = found.avatarUrl || found.avatar || avatarUrl;
-          role = (found.role || (teacher ? 'TEACHER' : 'STUDENT')).toUpperCase();
+          role = (found.role || (teacher ? 'TEACHER' : adminDoc ? 'ADMIN' : 'STUDENT')).toUpperCase();
           enrollmentNo = student?.enrollmentNo || '';
           studentLevel = student?.studentLevel || user?.studentLevel || '';
         }
       } catch (_) {}
     } else if (name) {
       try {
-        const [student, teacher] = await Promise.all([
+        const [student, teacher, adminDoc] = await Promise.all([
           Student.findOne({ name: new RegExp(`^${name}$`, 'i') }).select('name avatar avatarUrl role enrollmentNo studentLevel').lean().catch(() => null),
           Teacher.findOne({ name: new RegExp(`^${name}$`, 'i') }).select('name avatar avatarUrl role').lean().catch(() => null),
+          Admin.findOne({ name: new RegExp(`^${name}$`, 'i') }).select('name avatarUrl role').lean().catch(() => null),
         ]);
-        const found = student || teacher;
+        const found = student || teacher || adminDoc;
         if (found) {
           avatarUrl = found.avatarUrl || found.avatar || avatarUrl;
-          role = (found.role || (teacher ? 'TEACHER' : 'STUDENT')).toUpperCase();
+          role = (found.role || (teacher ? 'TEACHER' : adminDoc ? 'ADMIN' : 'STUDENT')).toUpperCase();
           enrollmentNo = student?.enrollmentNo || '';
           studentLevel = student?.studentLevel || '';
         }
@@ -90,7 +93,7 @@ class ChatService {
 
     return {
       userId: idStr,
-      name: name || (role === 'TEACHER' ? 'Teacher' : 'Student'),
+      name: name || (role === 'TEACHER' ? 'Teacher' : role === 'ADMIN' ? 'Admin' : 'Student'),
       avatarUrl,
       role: role.toUpperCase(),
       enrollmentNo,
@@ -99,19 +102,35 @@ class ChatService {
   }
 
   /**
-   * Enriches raw Message documents with live avatars, seenBy details, and poll voters.
+   * Convenience wrapper to enrich a single saved/updated message before Socket.IO or HTTP response
+   */
+  async _enrichSingleMessage(rawMessage) {
+    if (!rawMessage) return rawMessage;
+    const [enriched] = await this._enrichMessages([rawMessage]);
+    return enriched || rawMessage;
+  }
+
+  /**
+   * Enriches raw Message documents with true sender identity across Student/Teacher/Admin/User,
+   * live avatars, seenBy details, and poll voters. Never drops real senderId ObjectIds.
    */
   async _enrichMessages(rawMessages = []) {
     if (!Array.isArray(rawMessages) || rawMessages.length === 0) {
       return [];
     }
 
-    const senderNames = [...new Set(rawMessages.map((m) => m.senderName).filter(Boolean))];
+    const unpopulatedNames = [];
     const relatedIds = new Set();
 
     rawMessages.forEach((m) => {
-      const sId = m.senderId?._id || m.senderId;
-      if (sId && mongoose.Types.ObjectId.isValid(sId.toString())) relatedIds.add(sId.toString());
+      const sObj = m.senderId && typeof m.senderId === 'object' ? m.senderId : null;
+      const sId = sObj?._id || (!sObj ? m.senderId : null);
+      const sIdStr = sId ? sId.toString() : '';
+      if (sIdStr && mongoose.Types.ObjectId.isValid(sIdStr)) {
+        relatedIds.add(sIdStr);
+      } else if (m.senderName) {
+        unpopulatedNames.push(m.senderName);
+      }
 
       if (Array.isArray(m.seenBy)) {
         m.seenBy.forEach((s) => {
@@ -139,65 +158,113 @@ class ChatService {
     });
 
     const relatedIdsArray = Array.from(relatedIds);
+    const uniqueUnpopulatedNames = [...new Set(unpopulatedNames)];
 
-    const [liveStudents, liveTeachers, liveUsers] = await Promise.all([
-      Student.find({
-        $or: [{ _id: { $in: relatedIdsArray } }, { name: { $in: senderNames } }],
-      })
-        .select('name avatar avatarUrl role enrollmentNo studentLevel')
-        .lean()
-        .catch(() => []),
-      Teacher.find({
-        $or: [{ _id: { $in: relatedIdsArray } }, { name: { $in: senderNames } }],
-      })
-        .select('name avatar avatarUrl role instruments')
-        .lean()
-        .catch(() => []),
-      User.find({
-        $or: [{ _id: { $in: relatedIdsArray } }, { name: { $in: senderNames } }],
-      })
-        .select('name avatar avatarUrl role studentLevel')
-        .lean()
-        .catch(() => []),
-    ]);
+    let liveStudents = [];
+    let liveTeachers = [];
+    let liveUsers = [];
+    let liveAdmins = [];
+    if (relatedIdsArray.length > 0 || uniqueUnpopulatedNames.length > 0) {
+      const orClauses = [];
+      if (relatedIdsArray.length > 0) orClauses.push({ _id: { $in: relatedIdsArray } });
+      if (uniqueUnpopulatedNames.length > 0) orClauses.push({ name: { $in: uniqueUnpopulatedNames } });
+      const lookupQuery = orClauses.length === 1 ? orClauses[0] : { $or: orClauses };
+
+      [liveStudents, liveTeachers, liveUsers, liveAdmins] = await Promise.all([
+        Student.find(lookupQuery)
+          .select('name avatar avatarUrl role enrollmentNo studentLevel')
+          .lean()
+          .catch(() => []),
+        Teacher.find(lookupQuery)
+          .select('name avatar avatarUrl role instruments')
+          .lean()
+          .catch(() => []),
+        User.find(lookupQuery)
+          .select('name avatar avatarUrl role studentLevel')
+          .lean()
+          .catch(() => []),
+        Admin.find(lookupQuery)
+          .select('name avatarUrl role')
+          .lean()
+          .catch(() => []),
+      ]);
+    }
 
     const entityMap = new Map();
+    const nameEntityMap = new Map();
     const avatarMap = new Map();
 
-    [...(liveStudents || []), ...(liveTeachers || []), ...(liveUsers || [])].forEach((e) => {
-      const av = e.avatarUrl || e.avatar;
-      if (e._id) {
-        entityMap.set(e._id.toString(), e);
-        if (av) avatarMap.set(e._id.toString(), av);
-      }
-      if (e.name) {
-        avatarMap.set(e.name.trim().toLowerCase(), av);
-      }
-    });
+    const registerEntities = (list = [], fallbackRole = 'STUDENT') => {
+      list.forEach((e) => {
+        if (!e) return;
+        const normalized = e.role ? e : { ...e, role: fallbackRole };
+        const av = normalized.avatarUrl || normalized.avatar;
+        if (normalized._id) {
+          const idKey = normalized._id.toString();
+          entityMap.set(idKey, normalized);
+          if (av) avatarMap.set(idKey, av);
+        }
+        if (normalized.name) {
+          const nameKey = normalized.name.trim().toLowerCase();
+          if (!nameEntityMap.has(nameKey)) {
+            nameEntityMap.set(nameKey, normalized);
+          }
+          if (av) avatarMap.set(nameKey, av);
+        }
+      });
+    };
+
+    registerEntities(liveStudents, 'STUDENT');
+    registerEntities(liveTeachers, 'TEACHER');
+    registerEntities(liveUsers, 'STUDENT');
+    registerEntities(liveAdmins, 'ADMIN');
 
     return rawMessages.map((m) => {
       const obj = typeof m.toObject === 'function' ? m.toObject() : { ...m };
-      const sId = (obj.senderId?._id || obj.senderId || '').toString();
-      const sName = (obj.senderName || obj.senderId?.name || '').trim().toLowerCase();
+      const existingSenderObj = obj.senderId && typeof obj.senderId === 'object' ? obj.senderId : null;
+      const rawSenderId = (existingSenderObj?._id || (!existingSenderObj ? obj.senderId : '') || '')
+        .toString()
+        .trim();
+      const hasRealObjectId = Boolean(
+        rawSenderId && !rawSenderId.startsWith('user_') && mongoose.Types.ObjectId.isValid(rawSenderId)
+      );
+      const sNameNormalized = (obj.senderName || existingSenderObj?.name || '').trim().toLowerCase();
+      const matchedEntity =
+        (rawSenderId ? entityMap.get(rawSenderId) : null) ||
+        (!hasRealObjectId && sNameNormalized ? nameEntityMap.get(sNameNormalized) : null);
+
+      const resolvedSenderId = hasRealObjectId
+        ? rawSenderId
+        : matchedEntity?._id
+          ? matchedEntity._id.toString()
+          : rawSenderId || (obj.senderName ? `user_${obj.senderName}` : 'user_student');
+
+      const resolvedSenderName = obj.senderName || matchedEntity?.name || existingSenderObj?.name || 'Student';
+      const resolvedSenderRole = (
+        matchedEntity?.role ||
+        existingSenderObj?.role ||
+        obj.senderRole ||
+        'STUDENT'
+      )
+        .toString()
+        .toUpperCase();
+
       const liveAvatar =
-        avatarMap.get(sId) ||
-        avatarMap.get(sName) ||
+        (resolvedSenderId ? avatarMap.get(resolvedSenderId) : null) ||
+        avatarMap.get(sNameNormalized) ||
         obj.senderAvatar ||
-        obj.senderId?.avatarUrl ||
-        obj.senderId?.avatar ||
+        existingSenderObj?.avatarUrl ||
+        existingSenderObj?.avatar ||
         null;
 
+      obj.senderName = resolvedSenderName;
       obj.senderAvatar = liveAvatar;
-      if (!obj.senderId) {
-        obj.senderId = {
-          _id: obj.senderName ? `user_${obj.senderName}` : 'user_student',
-          name: obj.senderName || 'Student',
-          avatarUrl: liveAvatar,
-          role: 'STUDENT',
-        };
-      } else if (typeof obj.senderId === 'object') {
-        obj.senderId.avatarUrl = liveAvatar;
-      }
+      obj.senderId = {
+        _id: resolvedSenderId,
+        name: resolvedSenderName,
+        avatarUrl: liveAvatar,
+        role: resolvedSenderRole,
+      };
 
       // Populate rich seenBy details
       const rawSeenList = Array.isArray(obj.seenBy) ? obj.seenBy : [];
@@ -359,13 +426,13 @@ class ChatService {
         : { ...filter, ...deltaCond };
       if (deltaFilter.$and) delete deltaFilter.$or;
 
-      const [rawDelta, totalDelta] = await Promise.all([
-        Message.find(deltaFilter)
-          .populate('senderId', 'name avatarUrl role email')
-          .sort({ updatedAt: 1, createdAt: 1 })
-          .limit(parsedLimit),
-        Message.countDocuments(deltaFilter),
-      ]);
+      const rawDeltaRows = await Message.find(deltaFilter)
+        .sort({ updatedAt: 1, createdAt: 1 })
+        .limit(parsedLimit + 1)
+        .lean();
+
+      const hasMoreDelta = rawDeltaRows.length > parsedLimit;
+      const rawDelta = hasMoreDelta ? rawDeltaRows.slice(0, parsedLimit) : rawDeltaRows;
 
       const activeDocs = [];
       const deletedIds = [];
@@ -387,9 +454,9 @@ class ChatService {
         pagination: {
           page: 1,
           limit: parsedLimit,
-          totalMessages: totalDelta,
+          totalMessages: rawDelta.length,
           totalPages: 1,
-          hasMore: totalDelta > rawDelta.length,
+          hasMore: hasMoreDelta,
         },
       };
     }
@@ -406,12 +473,35 @@ class ChatService {
     const parsedPage = Math.max(Number(page) || 1, 1);
     const skip = before ? 0 : (parsedPage - 1) * parsedLimit;
 
+    if (before) {
+      const rows = await Message.find(filter)
+        .sort({ createdAt: -1 })
+        .limit(parsedLimit + 1)
+        .lean();
+      const hasMore = rows.length > parsedLimit;
+      const sliced = hasMore ? rows.slice(0, parsedLimit) : rows;
+      const messages = await this._enrichMessages(sliced);
+      return {
+        messages: messages.reverse(),
+        deletedIds: [],
+        delta: false,
+        serverTimestamp,
+        pagination: {
+          page: 1,
+          limit: parsedLimit,
+          totalMessages: sliced.length,
+          totalPages: 1,
+          hasMore,
+        },
+      };
+    }
+
     const [rawMessages, totalMessages] = await Promise.all([
       Message.find(filter)
-        .populate('senderId', 'name avatarUrl role email')
         .sort({ createdAt: -1 })
         .skip(skip)
-        .limit(parsedLimit),
+        .limit(parsedLimit)
+        .lean(),
       Message.countDocuments(filter),
     ]);
 
@@ -518,9 +608,10 @@ class ChatService {
         groupId,
         senderId,
         clientTempId,
-      }).populate('senderId', 'name avatarUrl role email');
+      }).lean();
       if (existing) {
-        return { message: existing, deduplicated: true };
+        const enrichedExisting = await this._enrichSingleMessage(existing);
+        return { message: enrichedExisting, deduplicated: true };
       }
     }
 
@@ -673,15 +764,19 @@ class ChatService {
           groupId,
           senderId,
           clientTempId,
-        }).populate('senderId', 'name avatarUrl role email');
+        }).lean();
         if (raceWinner) {
-          return { message: raceWinner, deduplicated: true };
+          const enrichedWinner = await this._enrichSingleMessage(raceWinner);
+          return { message: enrichedWinner, deduplicated: true };
         }
       }
       throw createErr;
     }
 
-    const populated = await Message.findById(message._id).populate('senderId', 'name avatarUrl role email');
+    const rawCreated = await Message.findById(message._id).lean();
+    const populated = rawCreated
+      ? await this._enrichSingleMessage(rawCreated)
+      : await this._enrichSingleMessage(message);
 
     // Universal Real-Time Broadcast (Socket.IO + Native WebSocket)
     try {
@@ -785,7 +880,10 @@ class ChatService {
     message.markModified('pollData');
     await message.save();
 
-    const populated = await Message.findById(message._id).populate('senderId', 'name avatarUrl role email');
+    const rawUpdated = await Message.findById(message._id).lean();
+    const populated = rawUpdated
+      ? await this._enrichSingleMessage(rawUpdated)
+      : await this._enrichSingleMessage(message);
 
     try {
       broadcast(socketEvents.NEW_MESSAGE, populated, message.groupId);
@@ -823,7 +921,10 @@ class ChatService {
     message.markModified('pollData');
     await message.save();
 
-    const populated = await Message.findById(message._id).populate('senderId', 'name avatarUrl role email');
+    const rawUpdated = await Message.findById(message._id).lean();
+    const populated = rawUpdated
+      ? await this._enrichSingleMessage(rawUpdated)
+      : await this._enrichSingleMessage(message);
 
     try {
       broadcast(socketEvents.POLL_VOTED, populated, message.groupId);
@@ -960,7 +1061,9 @@ class ChatService {
           },
           groupId
         );
-        broadcast('group_updated', { groupId, unreadCount: 0 });
+        // Only notify this reader's own active devices/tabs so their unread badge resets cleanly
+        // without triggering a global GET /groups storm across all academy devices.
+        broadcastToUsers('group_updated', { groupId, unreadCount: 0 }, [userIdStr]);
       } catch (e) {
         logger.warn('[Broadcast Error in markGroupMessagesAsRead]:', e.message);
       }
@@ -1084,7 +1187,10 @@ class ChatService {
     message.editedAt = new Date();
     await message.save();
 
-    const populated = await Message.findById(messageId).populate('senderId', 'name avatarUrl role email');
+    const rawUpdated = await Message.findById(messageId).lean();
+    const populated = rawUpdated
+      ? await this._enrichSingleMessage(rawUpdated)
+      : await this._enrichSingleMessage(message);
 
     try {
       broadcast(socketEvents.MESSAGE_UPDATED, populated, message.groupId);
@@ -1289,10 +1395,10 @@ class ChatService {
     }
 
     const pinnedMessages = await Message.find(filter)
-      .populate('senderId', 'name avatarUrl role email')
-      .sort({ pinnedAt: -1, createdAt: -1 });
+      .sort({ pinnedAt: -1, createdAt: -1 })
+      .lean();
 
-    return pinnedMessages;
+    return this._enrichMessages(pinnedMessages);
   }
 
   /**
@@ -1315,8 +1421,8 @@ class ChatService {
     }
 
     const messages = await Message.find(filter)
-      .populate('senderId', 'name avatarUrl role')
-      .sort({ createdAt: -1 });
+      .sort({ createdAt: -1 })
+      .lean();
 
     const images = [];
     const documents = [];
@@ -1408,11 +1514,11 @@ class ChatService {
 
     const results = await Message.find(filter)
       .populate('groupId', 'title code avatar')
-      .populate('senderId', 'name avatarUrl role')
       .sort({ createdAt: -1 })
-      .limit(50);
+      .limit(50)
+      .lean();
 
-    return results;
+    return this._enrichMessages(results);
   }
 
   /**
@@ -1509,7 +1615,7 @@ class ChatService {
       await Message.deleteMany({ groupId });
       try {
         broadcast('chat_cleared', { groupId, clearedBy: userData.name || 'Admin' }, groupId);
-        broadcast('group_updated', { groupId });
+        broadcast('group_updated', { groupId }, groupId);
       } catch (e) {
         logger.warn('[Broadcast Error in clearGroupChat]:', e.message);
       }

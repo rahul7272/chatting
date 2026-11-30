@@ -10,7 +10,7 @@ const OtpSessionSchema = new mongoose.Schema(
     },
     role: {
       type: String,
-      enum: ['STUDENT', 'TEACHER'],
+      enum: ['STUDENT', 'TEACHER', 'TEACHER_REGISTER'],
       required: true,
     },
     otpHash: {

@@ -72,6 +72,11 @@ const NotificationSchema = new mongoose.Schema(
       type: String,
       default: '',
     },
+    classAvatar: {
+      type: String,
+      default: '',
+      trim: true,
+    },
     meetUrl: {
       type: String,
       default: '',

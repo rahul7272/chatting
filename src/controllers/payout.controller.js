@@ -7,6 +7,7 @@ const Group = require('../models/Group');
 const Attendance = require('../models/Attendance');
 const AuditLog = require('../models/AuditLog');
 const payoutService = require('../services/payout.service');
+const { resolveStudentBillingMetrics } = require('../utils/studentBilling');
 const { successResponse, errorResponse } = require('../utils/response');
 const statusCodes = require('../constants/statusCodes');
 
@@ -56,10 +57,11 @@ async function hydrateLedgerEntries(records) {
     const gDoc = groupMap.get(gId);
     const attDoc = attendanceMap.get(aId);
 
-    const sFee = (Number(r.studentFee) > 0 ? Number(r.studentFee) : (sDoc && Number(sDoc.fee) > 0 ? Number(sDoc.fee) : 800));
-    const tPkg = (Number(r.totalPackageClasses) > 0 ? Number(r.totalPackageClasses) : (sDoc && Number(sDoc.packageClasses) > 0 ? Number(sDoc.packageClasses) : 8));
+    const sMetrics = resolveStudentBillingMetrics(sDoc);
+    const sFee = r.studentFee !== undefined && r.studentFee !== null ? Number(r.studentFee) : sMetrics.studentFee;
+    const tPkg = Number(r.totalPackageClasses) > 0 ? Number(r.totalPackageClasses) : sMetrics.frequencyRate;
     const cPct = r.commissionPercent ?? (tDoc && tDoc.commissionPercentage) ?? 50;
-    const calcAmt = r.calculatedAmount ?? 50;
+    const calcAmt = r.calculatedAmount ?? 0;
     const pModel = r.payoutModel || (tDoc && tDoc.payoutType === 'CLASS_RATE' ? 'CLASS_RATE' : 'COMMISSION');
     const formula = r.calculationFormula || (
       pModel === 'CLASS_RATE'
@@ -77,6 +79,7 @@ async function hydrateLedgerEntries(records) {
       attendanceStatus: r.attendanceStatus || attDoc?.status || 'PRESENT',
       studentFee: sFee,
       totalPackageClasses: tPkg,
+      frequencyRate: tPkg,
       commissionPercent: cPct,
       calculatedAmount: calcAmt,
       payoutModel: pModel,
@@ -95,8 +98,9 @@ async function hydrateLedgerEntries(records) {
         name: sDoc.name || 'Enrolled Student',
         avatarUrl: sDoc.avatarUrl || '',
         phoneNumber: sDoc.phoneNumber || '',
-        fee: sDoc.fee || r.studentFee || 800,
-        packageClasses: sDoc.packageClasses || r.totalPackageClasses || 8,
+        fee: sDoc.fee !== undefined && sDoc.fee !== null ? sDoc.fee : (r.studentFee ?? sMetrics.studentFee),
+        frequencyRate: sDoc.frequencyRate || sDoc.packageClasses || tPkg,
+        packageClasses: sDoc.packageClasses || sDoc.frequencyRate || tPkg,
       } : { id: sId, name: 'Student', avatarUrl: '' },
       group: gDoc ? {
         id: gDoc._id,

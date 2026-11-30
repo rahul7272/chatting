@@ -6,6 +6,7 @@ const Attendance = require('../models/Attendance');
 const RenewalTask = require('../models/RenewalTask');
 const TeacherLedger = require('../models/TeacherLedger');
 const AuditLog = require('../models/AuditLog');
+const { resolveStudentBillingMetrics } = require('../utils/studentBilling');
 const { successResponse, errorResponse } = require('../utils/response');
 
 /**
@@ -29,7 +30,7 @@ const getDashboardStats = async (req, res, next) => {
       recentAttendance,
     ] = await Promise.all([
       // Students
-      Student.find().select('name phoneNumber avatarUrl batchName enrolledCreditBalance fee packageClasses status').lean(),
+      Student.find().select('name phoneNumber avatarUrl batchName enrolledCreditBalance fee frequencyRate packageClasses status').lean(),
 
       // Teachers
       Teacher.find().select('name phoneNumber avatarUrl subject payoutType commissionPercentage hourlyOrClassRate status').lean(),
@@ -188,16 +189,20 @@ const getDashboardStats = async (req, res, next) => {
           active: activeStudents,
           lowCreditsCount: lowCreditStudents.length,
           totalTuitionContracted,
-          lowCreditQueue: lowCreditStudents.slice(0, 10).map((s) => ({
-            id: s._id,
-            name: s.name,
-            phoneNumber: s.phoneNumber || '',
-            avatarUrl: s.avatarUrl || '',
-            batchName: s.batchName || 'General Roster',
-            enrolledCreditBalance: s.enrolledCreditBalance ?? 0,
-            fee: s.fee || 800,
-            packageClasses: s.packageClasses || 8,
-          })),
+          lowCreditQueue: lowCreditStudents.slice(0, 10).map((s) => {
+            const billing = resolveStudentBillingMetrics(s);
+            return {
+              id: s._id,
+              name: s.name,
+              phoneNumber: s.phoneNumber || '',
+              avatarUrl: s.avatarUrl || '',
+              batchName: s.batchName || 'General Roster',
+              enrolledCreditBalance: s.enrolledCreditBalance ?? 0,
+              fee: billing.studentFee,
+              frequencyRate: billing.frequencyRate,
+              packageClasses: billing.frequencyRate,
+            };
+          }),
         },
         teachers: {
           total: totalTeachers,

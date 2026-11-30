@@ -4,6 +4,7 @@ const Student = require('../models/Student');
 const Teacher = require('../models/Teacher');
 const User = require('../models/User');
 const Group = require('../models/Group');
+const { resolveStudentBillingMetrics } = require('../utils/studentBilling');
 
 // Helper to reliably find student across Student and User collections
 const findStudentDoc = async (id) => {
@@ -36,10 +37,12 @@ class PayoutService {
       findTeacherDoc(teacherId),
     ]);
 
-    // 1. Determine Student Fee & Total Classes
-    const studentFee = student && Number(student.fee) > 0 ? Number(student.fee) : 800;
-    const totalClasses = student && Number(student.packageClasses) > 0 ? Number(student.packageClasses) : 8;
-    const effectiveClassFee = Math.round((studentFee / totalClasses) * 100) / 100;
+    // 1. Determine Student Fee & Variable Frequency Divisor
+    const {
+      studentFee,
+      frequencyRate: totalClasses,
+      effectiveClassFee,
+    } = resolveStudentBillingMetrics(student);
 
     // 2. Determine Payout Model
     const isFixedClassRate = teacher && teacher.payoutType === 'CLASS_RATE';
@@ -110,6 +113,38 @@ class PayoutService {
       },
       { new: true }
     );
+  }
+
+  /**
+   * 2B. Recalculate ONLY unvalidated PENDING payouts for a single student
+   * (Used when an admin explicitly opts in after updating a student's fee/frequencyRate.)
+   */
+  async recalculatePendingForStudent(studentId) {
+    if (!studentId) return { updatedCount: 0 };
+    const sIdStr = studentId.toString();
+    const sIdFilter = mongoose.Types.ObjectId.isValid(sIdStr)
+      ? [sIdStr, new mongoose.Types.ObjectId(sIdStr)]
+      : [sIdStr];
+
+    const pendingRecords = await TeacherLedger.find({
+      studentId: { $in: sIdFilter },
+      status: 'PENDING',
+    }).lean();
+
+    let updatedCount = 0;
+    for (const record of pendingRecords) {
+      if (!record.attendanceId) continue;
+      await this.recordTeacherEarning({
+        teacherId: record.teacherId,
+        studentId: record.studentId,
+        groupId: record.groupId,
+        attendanceId: record.attendanceId,
+        classDate: record.classDate,
+        attendanceStatus: record.attendanceStatus || 'PRESENT',
+      });
+      updatedCount++;
+    }
+    return { updatedCount };
   }
 
   /**
@@ -443,6 +478,7 @@ class PayoutService {
           studentPhoto: sDoc?.avatarUrl || '',
           studentFee: r.studentFee,
           packageClasses: r.totalPackageClasses,
+          frequencyRate: r.totalPackageClasses,
           commissionPercent: r.commissionPercent,
           calculatedAmount: r.calculatedAmount,
           calculationFormula: r.calculationFormula,

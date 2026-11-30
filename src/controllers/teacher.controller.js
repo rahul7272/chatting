@@ -336,6 +336,17 @@ const updateTeacher = async (req, res, next) => {
     if (updateData.status !== undefined) {
       updateData.status = updateData.status === 'Left' ? 'Left' : updateData.status === 'Inactive' ? 'Inactive' : 'Active';
       updateData.isActive = updateData.status === 'Active';
+      if (updateData.status === 'Active' && updateData.approvalStatus === undefined) {
+        updateData.approvalStatus = 'APPROVED';
+      }
+    } else if (updateData.approvalStatus !== undefined) {
+      if (updateData.approvalStatus === 'APPROVED') {
+        updateData.status = 'Active';
+        updateData.isActive = true;
+      } else if (updateData.approvalStatus === 'REJECTED') {
+        updateData.status = 'Inactive';
+        updateData.isActive = false;
+      }
     } else if (updateData.isActive !== undefined) {
       updateData.status = updateData.isActive ? 'Active' : 'Left';
     }

@@ -47,6 +47,7 @@ const sendNotification = async (req, res, next) => {
 
     // Validate and fetch target groups / users
     let resolvedGroupTitles = [];
+    let resolvedPrimaryGroup = null;
     let validGroupIds = [];
     let validUserIds = Array.isArray(targetUserIds)
       ? targetUserIds.map((id) => id.toString().trim()).filter((id) => mongoose.Types.ObjectId.isValid(id))
@@ -58,6 +59,9 @@ const sendNotification = async (req, res, next) => {
       validGroupIds = targetGroupIds.filter((id) => mongoose.Types.ObjectId.isValid(id));
       const groups = await Group.find({ _id: { $in: validGroupIds } }).lean();
       resolvedGroupTitles = groups.map((g) => g.title);
+      if (groups.length === 1) {
+        resolvedPrimaryGroup = groups[0];
+      }
 
       // Calculate total unique recipients
       const memberSet = new Set();
@@ -91,6 +95,9 @@ const sendNotification = async (req, res, next) => {
       recipientCount = sCount + tCount;
     }
 
+    const primaryGroupAvatar =
+      (resolvedPrimaryGroup?.avatar || resolvedPrimaryGroup?.profilePic || '').toString().trim();
+
     // Create Notification document
     const notification = await Notification.create({
       title: title.trim(),
@@ -102,6 +109,13 @@ const sendNotification = async (req, res, next) => {
       targetGroupTitles: resolvedGroupTitles,
       targetUserIds: validUserIds,
       targetUserNames: resolvedUserNames,
+      ...(resolvedPrimaryGroup
+        ? {
+            classId: resolvedPrimaryGroup._id,
+            classTitle: resolvedPrimaryGroup.title,
+            classAvatar: primaryGroupAvatar,
+          }
+        : {}),
       actionUrl: actionUrl.trim(),
       meetUrl: meetUrl.trim(),
       sentBy: senderName,
@@ -109,6 +123,7 @@ const sendNotification = async (req, res, next) => {
       recipientsCount: recipientCount,
       metadata: {
         platformNote: 'Native Android/iOS Heads-up & Push Dispatch with sound/vibration headers',
+        ...(primaryGroupAvatar ? { groupAvatar: primaryGroupAvatar } : {}),
       },
     });
 
@@ -528,6 +543,8 @@ const ALERT_WINDOW_SPECS = {
   },
 };
 
+const _resolveGroupAvatar = (group) => (group?.avatar || group?.profilePic || '').toString().trim();
+
 const _buildClassAlertPayload = ({
   group,
   windowKey,
@@ -538,6 +555,7 @@ const _buildClassAlertPayload = ({
   isTest = false,
 }) => {
   const meetLink = group.meetUrl || group.meetLink || group.googleMeet?.meetUrl || '';
+  const groupAvatar = _resolveGroupAvatar(group);
   const templates = group.alertTemplates || {};
 
   if (windowKey === 'CUSTOM') {
@@ -550,11 +568,13 @@ const _buildClassAlertPayload = ({
       priority: 'STANDARD',
       meetLink,
       actionUrl: meetLink || `/groups/${group._id}`,
+      classAvatar: groupAvatar,
       metadata: {
         isTest: false,
         alertWindow: 'Custom',
         callAlert: false,
         ringtoneAlert: false,
+        ...(groupAvatar ? { groupAvatar } : {}),
       },
     };
   }
@@ -579,6 +599,7 @@ const _buildClassAlertPayload = ({
     priority: spec.priority,
     meetLink,
     actionUrl: meetLink || `/groups/${group._id}`,
+    classAvatar: groupAvatar,
     metadata: {
       isTest,
       alertWindow: windowKey,
@@ -586,6 +607,7 @@ const _buildClassAlertPayload = ({
       callAlert: Boolean(useCallAlert),
       ringtoneAlert: Boolean(useCallAlert),
       timeoutSeconds,
+      ...(groupAvatar ? { groupAvatar } : {}),
     },
   };
 };
@@ -693,6 +715,7 @@ const triggerClassAlerts = async (req, res, next) => {
             targetGroupTitles: [group.title],
             classId: group._id,
             classTitle: group.title,
+            classAvatar: payload.classAvatar || '',
             meetUrl: payload.meetLink,
             actionUrl: payload.actionUrl,
             sentBy: 'Automated Class Dispatcher',
@@ -831,6 +854,7 @@ const triggerTestAlert = async (req, res, next) => {
       targetGroupTitles: [group.title],
       classId: group._id,
       classTitle: group.title,
+      classAvatar: payload.classAvatar || '',
       meetUrl: payload.meetLink,
       actionUrl: payload.actionUrl,
       sentBy: senderName,

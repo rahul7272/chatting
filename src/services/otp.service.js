@@ -5,6 +5,13 @@ const { verifyFirebaseIdToken } = require('../config/firebase');
 const { normalizeCanonicalPhone, phonesMatch } = require('../utils/userLocator');
 const logger = require('../utils/logger');
 
+const ALLOWED_OTP_ROLES = new Set(['STUDENT', 'TEACHER', 'TEACHER_REGISTER']);
+
+const normalizeOtpRole = (role) => {
+  const normalized = (role || 'STUDENT').toString().trim().toUpperCase();
+  return ALLOWED_OTP_ROLES.has(normalized) ? normalized : 'STUDENT';
+};
+
 const hashOtp = ({ normalizedPhone, role, otp, salt }) => {
   return crypto
     .createHmac('sha256', env.jwt.secret)
@@ -67,7 +74,7 @@ const createAndDispatchOtp = async ({ phoneNumber, role }) => {
     throw err;
   }
 
-  const targetRole = role === 'TEACHER' ? 'TEACHER' : 'STUDENT';
+  const targetRole = normalizeOtpRole(role);
   const now = new Date();
 
   const existing = await OtpSession.findOne({ normalizedPhone, role: targetRole }).lean();
@@ -124,7 +131,7 @@ const verifyOtpChallenge = async ({ phoneNumber, role, otp, firebaseIdToken }) =
     throw err;
   }
 
-  const targetRole = role === 'TEACHER' ? 'TEACHER' : 'STUDENT';
+  const targetRole = normalizeOtpRole(role);
 
   // Path 1: Firebase Phone Auth token verification (real SMS handled via Firebase SDK)
   if (firebaseIdToken) {

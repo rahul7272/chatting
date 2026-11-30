@@ -109,10 +109,13 @@ class FcmService {
         actionUrl = '',
         _id,
         excludeUserId,
+        excludeUserIds = [],
         groupId,
         groupTitle,
+        groupAvatar,
         classId,
         classTitle,
+        classAvatar,
         senderId,
         senderName,
         sentAt,
@@ -143,9 +146,25 @@ class FcmService {
 
       const resolvedGroupId = (groupId || classId || (Array.isArray(targetGroupIds) && targetGroupIds[0]) || '').toString();
       const resolvedClassTitle = (classTitle || groupTitle || '').toString();
+      const resolvedClassAvatar = (
+        classAvatar ||
+        groupAvatar ||
+        metadata?.groupAvatar ||
+        metadata?.classAvatar ||
+        ''
+      )
+        .toString()
+        .trim();
+      const resolvedNotificationId = (_id || metadata?.messageId || '').toString();
+      const notificationTag = resolvedNotificationId
+        ? `${isChatMessage ? 'chat_msg' : 'notif'}_${resolvedNotificationId}`
+        : resolvedGroupId
+          ? `${isChatMessage ? 'chat_group' : 'group_notif'}_${resolvedGroupId}`
+          : '';
 
       const payloadData = {
-        notificationId: (_id || '').toString(),
+        notificationId: resolvedNotificationId,
+        ...(isChatMessage && resolvedNotificationId ? { messageId: resolvedNotificationId } : {}),
         type: type.toString(),
         priority: isChatMessage ? 'STANDARD' : priority.toString(),
         title: title.toString(),
@@ -160,6 +179,7 @@ class FcmService {
         sentAt: sentAt ? new Date(sentAt).toISOString() : new Date().toISOString(),
         ...(resolvedGroupId ? { groupId: resolvedGroupId, classId: resolvedGroupId } : {}),
         ...(resolvedClassTitle ? { groupTitle: resolvedClassTitle, classTitle: resolvedClassTitle } : {}),
+        ...(resolvedClassAvatar ? { groupAvatar: resolvedClassAvatar, classAvatar: resolvedClassAvatar } : {}),
         ...(senderId ? { senderId: senderId.toString() } : {}),
         ...(senderName ? { senderName: senderName.toString() } : {}),
       };
@@ -188,6 +208,7 @@ class FcmService {
                   priority: isHighPriority ? 'max' : 'high',
                   visibility: 'public',
                   clickAction: 'FLUTTER_NOTIFICATION_CLICK',
+                  ...(notificationTag ? { tag: notificationTag } : {}),
                   defaultVibrateTimings: true,
                   defaultSound: true,
                 },
@@ -213,7 +234,20 @@ class FcmService {
       };
 
       const hasSpecificUsers = Array.isArray(targetUserIds) && targetUserIds.length > 0;
-      const excludeFilter = excludeUserId ? { _id: { $ne: excludeUserId } } : {};
+      const excludedIds = [];
+      if (excludeUserId) excludedIds.push(excludeUserId);
+      if (Array.isArray(excludeUserIds)) {
+        excludeUserIds.forEach((id) => {
+          if (id) excludedIds.push(id);
+        });
+      }
+      const uniqueExcludedIds = [...new Set(excludedIds.map((id) => id.toString()))];
+      const excludeFilter =
+        uniqueExcludedIds.length === 1
+          ? { _id: { $ne: uniqueExcludedIds[0] } }
+          : uniqueExcludedIds.length > 1
+            ? { _id: { $nin: uniqueExcludedIds } }
+            : {};
       let tokens = [];
 
       if (hasSpecificUsers) {
@@ -489,6 +523,7 @@ class FcmService {
           mentionTokens = [...new Set(mentionTokens)].filter((t) => typeof t === 'string' && t.length > 10);
 
           if (mentionTokens.length > 0 && this._isMessagingReady()) {
+            const mentionTag = message._id ? `chat_msg_${message._id.toString()}` : undefined;
             const sentCount = await this._sendMulticastInChunks(mentionTokens, {
               notification: {
                 title: `@${senderName} mentioned you in ${groupTitle || 'Batch'}`,
@@ -496,9 +531,13 @@ class FcmService {
               },
               data: {
                 click_action: 'FLUTTER_NOTIFICATION_CLICK',
+                notificationId: (message._id || '').toString(),
+                messageId: (message._id || '').toString(),
                 groupId: groupId ? groupId.toString() : '',
                 groupTitle: groupTitle,
                 actionUrl: `/chat/${groupId}`,
+                senderId: actualSenderId ? actualSenderId.toString() : '',
+                senderName: senderName,
                 type: 'CHAT_MENTION',
                 priority: 'HIGH',
               },
@@ -508,6 +547,8 @@ class FcmService {
                   channelId: 'high_importance_channel',
                   sound: 'default',
                   priority: 'max',
+                  clickAction: 'FLUTTER_NOTIFICATION_CLICK',
+                  ...(mentionTag ? { tag: mentionTag } : {}),
                 },
               },
             });
@@ -532,6 +573,10 @@ class FcmService {
         senderId: actualSenderId ? actualSenderId.toString() : '',
         senderName: senderName,
         excludeUserId: actualSenderId ? actualSenderId.toString() : null,
+        excludeUserIds: [
+          ...(actualSenderId ? [actualSenderId.toString()] : []),
+          ...specificMentionedUserIds,
+        ],
       };
 
       await this.dispatchNotification(payload);
@@ -568,6 +613,8 @@ class FcmService {
             notification: {
               channelId: 'announcements_channel',
               sound: 'default',
+              clickAction: 'FLUTTER_NOTIFICATION_CLICK',
+              tag: `attendance_${studentId.toString()}`,
             },
           },
           apns: {
@@ -615,6 +662,7 @@ class FcmService {
         notification: {
           channelId: 'high_importance_channel',
           sound: 'default',
+          clickAction: 'FLUTTER_NOTIFICATION_CLICK',
         },
       },
       apns: {

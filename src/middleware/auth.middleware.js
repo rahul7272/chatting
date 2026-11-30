@@ -24,6 +24,23 @@ const timingSafeStringEqual = (a, b) => {
   return crypto.timingSafeEqual(bufA, bufB);
 };
 
+const AUTH_CACHE_TTL_MS = 15 * 1000;
+const AUTH_CACHE_MAX_SIZE = 2000;
+const authAccountCache = new Map();
+
+const clearAuthCache = (userId) => {
+  if (!userId) {
+    authAccountCache.clear();
+    return;
+  }
+  const prefix = `${userId}:`;
+  for (const key of authAccountCache.keys()) {
+    if (key.startsWith(prefix)) {
+      authAccountCache.delete(key);
+    }
+  }
+};
+
 const resolveRequestAuth = async (req) => {
   const authHeader = req.headers.authorization;
 
@@ -64,17 +81,29 @@ const resolveRequestAuth = async (req) => {
   }
 
   if (mongoose.connection.readyState === 1 && decoded.userId !== 'dev_admin_id') {
-    const accountInfo = await findAccountById(decoded.userId, { includeDevAdmin: false });
+    const cacheKey = `${decoded.userId}:${(decoded.role || '').toUpperCase()}`;
+    const now = Date.now();
+    const cached = authAccountCache.get(cacheKey);
+    if (cached && cached.expiresAt > now) {
+      return cached.result;
+    }
+
+    const accountInfo = await findAccountById(decoded.userId, {
+      includeDevAdmin: false,
+      roleHint: decoded.role,
+      lean: true,
+    });
     if (!accountInfo || !accountInfo.account) {
       return { errorStatus: statusCodes.UNAUTHORIZED, errorMessage: 'Account no longer exists. Please log in again.' };
     }
 
     const activeCheck = isAccountActive(accountInfo.account);
     if (!activeCheck.active) {
+      authAccountCache.delete(cacheKey);
       return { errorStatus: statusCodes.FORBIDDEN, errorMessage: activeCheck.reason };
     }
 
-    return {
+    const result = {
       user: {
         ...decoded,
         userId: accountInfo.account._id.toString(),
@@ -84,6 +113,11 @@ const resolveRequestAuth = async (req) => {
         email: accountInfo.account.email || '',
       },
     };
+    if (authAccountCache.size >= AUTH_CACHE_MAX_SIZE) {
+      authAccountCache.delete(authAccountCache.keys().next().value);
+    }
+    authAccountCache.set(cacheKey, { result, expiresAt: now + AUTH_CACHE_TTL_MS });
+    return result;
   }
 
   if (decoded.userId === 'dev_admin_id' && env.isProduction) {
@@ -119,4 +153,4 @@ const optionalAuthenticate = async (req, res, next) => {
   return next();
 };
 
-module.exports = { authenticate, optionalAuthenticate };
+module.exports = { authenticate, optionalAuthenticate, clearAuthCache };

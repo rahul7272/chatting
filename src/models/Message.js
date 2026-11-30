@@ -147,6 +147,7 @@ const MessageSchema = new mongoose.Schema(
 );
 
 MessageSchema.index({ groupId: 1, createdAt: -1 });
+MessageSchema.index({ groupId: 1, isDeleted: 1, createdAt: -1 });
 MessageSchema.index({ groupId: 1, updatedAt: -1 });
 MessageSchema.index({ groupId: 1, isPinned: 1 });
 MessageSchema.index({ groupId: 1, type: 1 });

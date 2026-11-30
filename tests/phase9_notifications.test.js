@@ -236,6 +236,8 @@ test('4. fcmService sends data-only payload for call alerts and avoids dual topi
       priority: 'URGENT',
       targetAudience: 'BATCH_GROUPS',
       targetGroupIds: [gid],
+      classTitle: 'Vocal Evening',
+      classAvatar: '/uploads/groups/vocal.png',
       meetUrl: 'https://meet.google.com/live',
       metadata: { alertWindow: 'T-0M', callAlert: true },
     });
@@ -245,6 +247,8 @@ test('4. fcmService sends data-only payload for call alerts and avoids dual topi
     // Must omit top-level notification block on Android Call Alert so OS doesn't suppress call UI
     assert.equal(capturedPayloads[0].notification, undefined);
     assert.equal(capturedPayloads[0].data.isCallAlert, 'true');
+    assert.equal(capturedPayloads[0].data.classAvatar, '/uploads/groups/vocal.png');
+    assert.equal(capturedPayloads[0].data.groupAvatar, '/uploads/groups/vocal.png');
     assert.equal(capturedPayloads[0].android.priority, 'high');
     assert.equal(capturedPayloads[0].android.ttl, 180 * 1000);
   } finally {
@@ -477,6 +481,7 @@ test('9. group.controller sendAnnouncement persists Notification and dispatches 
     Group.findById = async () => ({
       _id: gid,
       title: 'Tabla Morning',
+      avatar: '/uploads/groups/tabla.jpg',
       studentIds: [sid],
       teacherIds: [],
       announcements: [],
@@ -507,6 +512,7 @@ test('9. group.controller sendAnnouncement persists Notification and dispatches 
     assert.equal(res.statusCode, 200);
     assert.equal(created.length, 1);
     assert.equal(created[0].targetAudience, 'BATCH_GROUPS');
+    assert.equal(created[0].classAvatar, '/uploads/groups/tabla.jpg');
     assert.deepEqual(created[0].targetUserIds, [sid.toString()]);
     assert.equal(dispatched.length, 1);
   } finally {

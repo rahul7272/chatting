@@ -6,6 +6,7 @@ const RenewalTask = require('../models/RenewalTask');
 const Attendance = require('../models/Attendance');
 const Group = require('../models/Group');
 const Teacher = require('../models/Teacher');
+const { extractFrequencyInput, parseFrequencyRate, parseStudentFee } = require('../utils/studentBilling');
 const { successResponse, errorResponse } = require('../utils/response');
 const statusCodes = require('../constants/statusCodes');
 
@@ -125,6 +126,15 @@ const adjustCredits = async (req, res, next) => {
       return errorResponse(res, 'studentId, delta, and reason are required.', statusCodes.BAD_REQUEST);
     }
 
+    const freqParsed = parseFrequencyRate(extractFrequencyInput(req.body));
+    if (freqParsed.provided && !freqParsed.valid) {
+      return errorResponse(res, 'Frequency Rate must be at least 1 class.', statusCodes.BAD_REQUEST);
+    }
+    const feeParsed = parseStudentFee(req.body.fee);
+    if (feeParsed.provided && !feeParsed.valid) {
+      return errorResponse(res, 'Fee must be a non-negative number.', statusCodes.BAD_REQUEST);
+    }
+
     const student = await findStudent(studentId);
     if (!student) {
       return errorResponse(res, 'Student not found.', statusCodes.NOT_FOUND);
@@ -132,6 +142,13 @@ const adjustCredits = async (req, res, next) => {
 
     const newBalance = (student.enrolledCreditBalance || 0) + Number(delta);
     student.enrolledCreditBalance = newBalance;
+    if (freqParsed.provided && freqParsed.valid) {
+      student.frequencyRate = freqParsed.value;
+      student.packageClasses = freqParsed.value;
+    }
+    if (feeParsed.provided && feeParsed.valid) {
+      student.fee = feeParsed.value;
+    }
     await student.save();
 
     // Keep corresponding account in other collection in sync if exists
@@ -141,6 +158,13 @@ const adjustCredits = async (req, res, next) => {
         : await Student.findById(studentId);
       if (otherAccount) {
         otherAccount.enrolledCreditBalance = newBalance;
+        if (freqParsed.provided && freqParsed.valid) {
+          otherAccount.frequencyRate = freqParsed.value;
+          otherAccount.packageClasses = freqParsed.value;
+        }
+        if (feeParsed.provided && feeParsed.valid) {
+          otherAccount.fee = feeParsed.value;
+        }
         await otherAccount.save();
       }
     } catch (_) {}

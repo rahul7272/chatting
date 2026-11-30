@@ -56,10 +56,18 @@ const startServer = async () => {
 
   // Automated Background Dispatcher for Scheduled Chat Messages
   const chatService = require('./services/chat.service');
+  let isScheduledDispatchRunning = false;
   setInterval(() => {
-    chatService.dispatchDueScheduledMessages().catch((err) => {
-      // Background catch
-    });
+    if (isScheduledDispatchRunning) return;
+    isScheduledDispatchRunning = true;
+    chatService
+      .dispatchDueScheduledMessages()
+      .catch(() => {
+        // Background catch
+      })
+      .finally(() => {
+        isScheduledDispatchRunning = false;
+      });
   }, 15 * 1000); // Check every 15 seconds for timely delivery
 };
 

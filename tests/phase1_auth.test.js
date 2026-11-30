@@ -503,3 +503,120 @@ test('6. user.controller getMyProfile never leaks User.findOne() fallback & chat
     User.findOne = orig.UserFindOne;
   }
 });
+
+test('7. Teacher self-registration dispatches TEACHER_REGISTER OTP, creates PENDING inactive teacher, and prevents premature login', async () => {
+  const Teacher = require('../src/models/Teacher');
+  const otpService = require('../src/services/otp.service');
+  const authController = require('../src/controllers/auth.controller');
+  const teacherController = require('../src/controllers/teacher.controller');
+
+  const stubs = {
+    TeacherFindOne: Teacher.findOne,
+    TeacherCreate: Teacher.create,
+    TeacherFindByIdAndUpdate: Teacher.findByIdAndUpdate,
+    createOtp: otpService.createAndDispatchOtp,
+    verifyOtp: otpService.verifyOtpChallenge,
+  };
+
+  let createdTeacherDoc = null;
+  let requestedRole = null;
+  let verifiedRole = null;
+  let adminUpdatedFields = null;
+
+  try {
+    Teacher.findOne = async () => createdTeacherDoc;
+    Teacher.create = async (doc) => {
+      createdTeacherDoc = {
+        _id: new mongoose.Types.ObjectId(),
+        ...doc,
+        save: async () => {},
+      };
+      return createdTeacherDoc;
+    };
+    otpService.createAndDispatchOtp = async ({ phoneNumber, role }) => {
+      requestedRole = role;
+      return { normalizedPhone: '9876543210', expiresInSeconds: 300, resendCooldownSeconds: 30, channel: 'dev_console' };
+    };
+    otpService.verifyOtpChallenge = async ({ phoneNumber, role, otp }) => {
+      verifiedRole = role;
+      return { verified: true, method: 'otp_session', verifiedPhone: phoneNumber };
+    };
+    Teacher.findByIdAndUpdate = async (_id, updateData) => {
+      adminUpdatedFields = updateData;
+      return { _id, ...updateData };
+    };
+
+    // 1. Dispatch OTP for teacher registration
+    const resOtp = createMockRes();
+    await authController.requestTeacherRegistrationOtp(
+      { body: { phoneNumber: '9876543210', email: 'meera.faculty@example.com' } },
+      resOtp,
+      (e) => { throw e; }
+    );
+    assert.equal(resOtp.statusCode, 200);
+    assert.equal(requestedRole, 'TEACHER_REGISTER');
+
+    // 2. Complete teacher registration -> creates Inactive + PENDING faculty record
+    const resReg = createMockRes();
+    await authController.registerTeacher(
+      {
+        body: {
+          name: 'Meera Joshi',
+          phoneNumber: '9876543210',
+          email: 'meera.faculty@example.com',
+          otp: '123456',
+          instruments: ['Classical Vocal', 'Harmonium'],
+          qualification: 'M.Mus',
+          experienceYears: 6,
+          city: 'Jaipur',
+          state: 'Rajasthan',
+        },
+      },
+      resReg,
+      (e) => { throw e; }
+    );
+    assert.equal(resReg.statusCode, 201);
+    assert.equal(verifiedRole, 'TEACHER_REGISTER');
+    assert.equal(resReg.body.data.approvalPending, true);
+    assert.equal(createdTeacherDoc.status, 'Inactive');
+    assert.equal(createdTeacherDoc.isActive, false);
+    assert.equal(createdTeacherDoc.approvalStatus, 'PENDING');
+    assert.equal(createdTeacherDoc.registrationSource, 'SELF_SIGNUP');
+
+    // 3. Pending teacher cannot sign in until admin approves
+    const resPrematureLogin = createMockRes();
+    await authController.requestOtp(
+      { body: { phoneNumber: '9876543210', role: 'TEACHER' } },
+      resPrematureLogin,
+      (e) => { throw e; }
+    );
+    assert.equal(resPrematureLogin.statusCode, 403);
+    assert.match(resPrematureLogin.body.message, /pending academy administrator approval/i);
+
+    // 4. Duplicate registration request returns 409 Conflict
+    const resDup = createMockRes();
+    await authController.requestTeacherRegistrationOtp(
+      { body: { phoneNumber: '9876543210', email: 'meera.faculty@example.com' } },
+      resDup,
+      (e) => { throw e; }
+    );
+    assert.equal(resDup.statusCode, 409);
+
+    // 5. Admin approval marks approvalStatus = APPROVED and status = Active
+    const resApprove = createMockRes();
+    await teacherController.updateTeacher(
+      { params: { id: createdTeacherDoc._id.toString() }, body: { status: 'Active' } },
+      resApprove,
+      (e) => { throw e; }
+    );
+    assert.equal(resApprove.statusCode, 200);
+    assert.equal(adminUpdatedFields.isActive, true);
+    assert.equal(adminUpdatedFields.approvalStatus, 'APPROVED');
+  } finally {
+    Teacher.findOne = stubs.TeacherFindOne;
+    Teacher.create = stubs.TeacherCreate;
+    Teacher.findByIdAndUpdate = stubs.TeacherFindByIdAndUpdate;
+    otpService.createAndDispatchOtp = stubs.createOtp;
+    otpService.verifyOtpChallenge = stubs.verifyOtp;
+  }
+});

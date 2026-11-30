@@ -88,14 +88,22 @@ const StudentSchema = new mongoose.Schema(
       type: [String],
       default: [],
     },
-    // Course / Admission Fee (e.g. 800)
+    // Course / Admission Fee (e.g. 800; explicit 0 allowed for scholarship/free)
     fee: {
       type: Number,
+      min: 0,
       default: 800,
     },
-    // Total classes enrolled in package (e.g. 8)
+    // Student Frequency Rate / Classes covered by Fee (e.g. 4, 8, 12, 16)
+    frequencyRate: {
+      type: Number,
+      min: 1,
+      default: 8,
+    },
+    // Legacy alias synchronized with frequencyRate for package class divisor
     packageClasses: {
       type: Number,
+      min: 1,
       default: 8,
     },
     // Batch Name / Group
@@ -196,6 +204,19 @@ StudentSchema.pre('save', function (next) {
   }
   if (this.status) {
     this.isActive = this.status !== 'Left';
+  }
+  if (this.isModified('frequencyRate') && !this.isModified('packageClasses')) {
+    this.packageClasses = this.frequencyRate;
+  } else if (this.isModified('packageClasses') && !this.isModified('frequencyRate')) {
+    this.frequencyRate = this.packageClasses;
+  } else {
+    const syncedFrequency = Number(this.frequencyRate) >= 1
+      ? Math.round(Number(this.frequencyRate))
+      : Number(this.packageClasses) >= 1
+        ? Math.round(Number(this.packageClasses))
+        : 8;
+    this.frequencyRate = syncedFrequency;
+    this.packageClasses = syncedFrequency;
   }
   next();
 });

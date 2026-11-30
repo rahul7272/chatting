@@ -261,5 +261,9 @@ GroupSchema.pre('save', function (next) {
   next();
 });
 
+GroupSchema.index({ studentIds: 1 });
+GroupSchema.index({ teacherIds: 1 });
+GroupSchema.index({ status: 1, isActive: 1 });
+
 module.exports = mongoose.model('Group', GroupSchema);
 

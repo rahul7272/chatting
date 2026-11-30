@@ -52,12 +52,13 @@ app.use(
   })
 );
 
-// Fallback resolver: if legacy requests omit the subfolder, search across subfolders
-app.use('/uploads/:fileName', (req, res, next) => {
+// Fallback resolver: if legacy requests omit the subfolder, search asynchronously across subfolders
+app.use('/uploads/:fileName', async (req, res, next) => {
   const fileName = req.params.fileName;
   for (const dir of uploadSubdirs) {
     const candidate = path.join(uploadsDir, dir, fileName);
-    if (fs.existsSync(candidate)) {
+    try {
+      await fs.promises.access(candidate, fs.constants.R_OK);
       if (candidate.toLowerCase().endsWith('.pdf')) {
         res.setHeader('Content-Type', 'application/pdf');
         res.setHeader('Content-Disposition', 'inline');
@@ -65,6 +66,8 @@ app.use('/uploads/:fileName', (req, res, next) => {
       res.setHeader('Access-Control-Allow-Origin', '*');
       res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Type');
       return res.sendFile(candidate);
+    } catch (_) {
+      // Try next subfolder
     }
   }
   next();

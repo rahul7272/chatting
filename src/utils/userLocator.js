@@ -103,6 +103,12 @@ const isAccountActive = (account) => {
   if (!account) {
     return { active: false, reason: 'Account does not exist.' };
   }
+  if (account.approvalStatus === 'PENDING') {
+    return {
+      active: false,
+      reason: 'Your faculty registration is pending academy administrator approval. You will be able to sign in once approved.',
+    };
+  }
   if (account.status === 'Left') {
     return {
       active: false,
@@ -135,6 +141,21 @@ const findInCollectionPrioritizingPrimary = async (Model, primaryQuery, fallback
   return null;
 };
 
+const AUTH_LIGHT_SELECT = 'name email role status isActive avatar avatarUrl';
+
+const queryByIdWithOptions = (Model, id, options = {}) => {
+  let q = Model.findById(id);
+  if (options.select && typeof q?.select === 'function') {
+    q = q.select(options.select);
+  } else if (options.lean && typeof q?.select === 'function') {
+    q = q.select(AUTH_LIGHT_SELECT);
+  }
+  if (options.lean && typeof q?.lean === 'function') {
+    q = q.lean();
+  }
+  return q;
+};
+
 const findAccountById = async (id, options = {}) => {
   if (!id) return null;
   const includeDevAdmin =
@@ -162,16 +183,49 @@ const findAccountById = async (id, options = {}) => {
     return null;
   }
 
-  const [student, teacher, admin, legacyUser] = await Promise.all([
-    Student.findById(id),
-    Teacher.findById(id),
-    Admin.findById(id),
-    User.findById(id),
-  ]);
-  if (student) return { account: student, type: 'STUDENT', Model: Student };
-  if (teacher) return { account: teacher, type: 'TEACHER', Model: Teacher };
-  if (admin) return { account: admin, type: admin.role || 'ADMIN', Model: Admin };
-  if (legacyUser) return { account: legacyUser, type: legacyUser.role || 'STUDENT', Model: User };
+  const roleHint = (options.roleHint || '').toUpperCase();
+  const candidates = [
+    { type: 'STUDENT', Model: Student },
+    { type: 'TEACHER', Model: Teacher },
+    { type: 'ADMIN', Model: Admin },
+    { type: 'LEGACY', Model: User },
+  ];
+
+  // Query the JWT-hinted collection first (1 indexed lookup instead of 4)
+  let hintedType = null;
+  if (roleHint === 'STUDENT') hintedType = 'STUDENT';
+  else if (roleHint === 'TEACHER') hintedType = 'TEACHER';
+  else if (roleHint === 'ADMIN' || roleHint === 'MANAGER') hintedType = 'ADMIN';
+
+  if (hintedType) {
+    const primary = candidates.find((c) => c.type === hintedType);
+    const doc = await queryByIdWithOptions(primary.Model, id, options);
+    if (doc) {
+      return {
+        account: doc,
+        type: hintedType === 'ADMIN' ? doc.role || 'ADMIN' : hintedType,
+        Model: primary.Model,
+      };
+    }
+  }
+
+  const remaining = candidates.filter((c) => c.type !== hintedType);
+  const docs = await Promise.all(
+    remaining.map((c) => queryByIdWithOptions(c.Model, id, options))
+  );
+  for (let i = 0; i < remaining.length; i++) {
+    const doc = docs[i];
+    if (doc) {
+      const c = remaining[i];
+      const resolvedType =
+        c.type === 'ADMIN'
+          ? doc.role || 'ADMIN'
+          : c.type === 'LEGACY'
+            ? doc.role || 'STUDENT'
+            : c.type;
+      return { account: doc, type: resolvedType, Model: c.Model };
+    }
+  }
   return null;
 };
 

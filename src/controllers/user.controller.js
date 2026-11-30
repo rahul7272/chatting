@@ -3,6 +3,13 @@ const Student = require('../models/Student');
 const Teacher = require('../models/Teacher');
 const Admin = require('../models/Admin');
 const { findAccountById, normalizeCanonicalPhone, isAccountActive } = require('../utils/userLocator');
+const payoutService = require('../services/payout.service');
+const {
+  DEFAULT_FREQUENCY_RATE,
+  extractFrequencyInput,
+  parseFrequencyRate,
+  parseStudentFee,
+} = require('../utils/studentBilling');
 const { successResponse, errorResponse } = require('../utils/response');
 const statusCodes = require('../constants/statusCodes');
 const { ROLES } = require('../constants/roles');
@@ -177,11 +184,21 @@ const createUser = async (req, res, next) => {
         status = 'Active',
         teacherName,
         teachers = [],
-        fee = 0,
+        fee,
         batchName,
         gst = 'NO',
         enrollmentNo,
       } = req.body;
+
+      const freqParsed = parseFrequencyRate(extractFrequencyInput(req.body), DEFAULT_FREQUENCY_RATE);
+      if (freqParsed.provided && !freqParsed.valid) {
+        return errorResponse(res, 'Frequency Rate must be at least 1 class per cycle.', statusCodes.BAD_REQUEST);
+      }
+
+      const feeParsed = parseStudentFee(fee);
+      if (feeParsed.provided && !feeParsed.valid) {
+        return errorResponse(res, 'Course fee cannot be negative.', statusCodes.BAD_REQUEST);
+      }
 
       const isStudentActive = status === 'Active';
       const cleanEnrollmentNo = enrollmentNo && enrollmentNo.trim()
@@ -224,7 +241,9 @@ const createUser = async (req, res, next) => {
         isActive: isStudentActive,
         teacherName: resolvedTeacherName,
         teachers: parsedTeachers,
-        fee: Number(fee) || 0,
+        ...(feeParsed.provided ? { fee: feeParsed.value } : {}),
+        frequencyRate: freqParsed.value,
+        packageClasses: freqParsed.value,
         batchName: batchName ? batchName.trim() : '',
         gst: gst === 'YES' ? 'YES' : 'NO',
         enrollmentNo: cleanEnrollmentNo,
@@ -261,6 +280,10 @@ const updateUser = async (req, res, next) => {
 
     const { Model } = accountInfo;
     const updateData = { ...req.body };
+    const shouldRecalcPending =
+      updateData.recalculatePendingPayouts === true ||
+      updateData.recalculatePendingPayouts === 'true';
+    delete updateData.recalculatePendingPayouts;
 
     if (typeof updateData.instruments === 'string') {
       updateData.instruments = updateData.instruments.split(',').map((s) => s.trim()).filter(Boolean);
@@ -323,7 +346,31 @@ const updateUser = async (req, res, next) => {
     }
 
     if (updateData.fee !== undefined) {
-      updateData.fee = Number(updateData.fee) || 0;
+      const feeParsed = parseStudentFee(updateData.fee);
+      if (!feeParsed.valid) {
+        return errorResponse(res, 'Course fee cannot be negative.', statusCodes.BAD_REQUEST);
+      }
+      if (feeParsed.provided) {
+        updateData.fee = feeParsed.value;
+      } else {
+        delete updateData.fee;
+      }
+    }
+
+    const rawFreqInput = extractFrequencyInput(updateData);
+    delete updateData.classesPerCycle;
+    if (rawFreqInput !== undefined) {
+      const freqParsed = parseFrequencyRate(rawFreqInput);
+      if (!freqParsed.valid) {
+        return errorResponse(res, 'Frequency Rate must be at least 1 class per cycle.', statusCodes.BAD_REQUEST);
+      }
+      if (freqParsed.provided) {
+        updateData.frequencyRate = freqParsed.value;
+        updateData.packageClasses = freqParsed.value;
+      } else {
+        delete updateData.frequencyRate;
+        delete updateData.packageClasses;
+      }
     }
 
     if (updateData.status !== undefined) {
@@ -352,7 +399,19 @@ const updateUser = async (req, res, next) => {
       runValidators: true,
     });
 
-    return successResponse(res, { user: updated }, 'Details updated successfully.');
+    let recalculatedPendingCount = 0;
+    if (shouldRecalcPending && accountInfo.type === 'STUDENT' && updated) {
+      const recalc = await payoutService.recalculatePendingForStudent(req.params.id);
+      recalculatedPendingCount = recalc.updatedCount || 0;
+    }
+
+    return successResponse(
+      res,
+      { user: updated, recalculatedPendingCount },
+      recalculatedPendingCount > 0
+        ? `Details updated & ${recalculatedPendingCount} pending payout entry(s) recalculated.`
+        : 'Details updated successfully.'
+    );
   } catch (err) {
     next(err);
   }

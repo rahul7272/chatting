@@ -104,6 +104,17 @@ const TeacherSchema = new mongoose.Schema(
       default: 'Active',
       index: true,
     },
+    registrationSource: {
+      type: String,
+      enum: ['ADMIN', 'SELF_SIGNUP'],
+      default: 'ADMIN',
+    },
+    approvalStatus: {
+      type: String,
+      enum: ['APPROVED', 'PENDING', 'REJECTED'],
+      default: 'APPROVED',
+      index: true,
+    },
     role: {
       type: String,
       default: 'TEACHER',

@@ -17,7 +17,7 @@ const fcmService = require('../services/fcm.service');
 /**
  * Helper to populate teacher and students with all profile fields from Student and Teacher models
  */
-const populateGroup = (query) => {
+const populateTeachersOnly = (query) => {
   return query
     .populate({
       path: 'teacherId',
@@ -28,12 +28,15 @@ const populateGroup = (query) => {
       path: 'teacherIds',
       model: 'Teacher',
       select: 'name email phoneNumber avatar avatarUrl qualification instruments',
-    })
-    .populate({
-      path: 'studentIds',
-      model: 'Student',
-      select: 'name email phoneNumber avatar avatarUrl enrolledCreditBalance studentLevel status enrollmentNo city state instruments createdAt admissionDate',
     });
+};
+
+const populateGroup = (query) => {
+  return populateTeachersOnly(query).populate({
+    path: 'studentIds',
+    model: 'Student',
+    select: 'name email phoneNumber avatar avatarUrl enrolledCreditBalance studentLevel status enrollmentNo city state instruments createdAt admissionDate',
+  });
 };
 
 /**
@@ -124,11 +127,28 @@ const listGroups = async (req, res, next) => {
 
     const skip = (parseInt(page) - 1) * parseInt(limit);
 
+    const isMobileList =
+      !isAllRequested && userRole !== ROLES.ADMIN && userRole !== ROLES.MANAGER;
+    const includeLogs = req.query.includeLogs === 'true';
+
+    let groupFindQuery = isMobileList
+      ? populateTeachersOnly(
+          Group.find(filter).select(
+            '-recordings -resources -announcements -activityLogs -teacherHistory'
+          )
+        )
+      : populateGroup(
+          includeLogs
+            ? Group.find(filter)
+            : Group.find(filter).select('-activityLogs -teacherHistory')
+        );
+
     const [groups, total] = await Promise.all([
-      populateGroup(Group.find(filter))
+      groupFindQuery
         .sort(sortOptions)
         .skip(skip)
-        .limit(parseInt(limit)),
+        .limit(parseInt(limit))
+        .lean(),
       Group.countDocuments(filter),
     ]);
 
@@ -143,10 +163,16 @@ const listGroups = async (req, res, next) => {
 
     if (groupIds.length > 0) {
       try {
-        const groupObjIds = groupIds.map((id) =>
-          mongoose.Types.ObjectId.isValid(id) ? new mongoose.Types.ObjectId(id.toString()) : id
-        );
-        const groupIdsAll = [...groupIds, ...groupObjIds];
+        const groupIdSet = new Map();
+        groupIds.forEach((id) => {
+          if (!id) return;
+          groupIdSet.set(id.toString(), id);
+          if (mongoose.Types.ObjectId.isValid(id.toString())) {
+            const oid = new mongoose.Types.ObjectId(id.toString());
+            groupIdSet.set(`oid:${oid.toString()}`, oid);
+          }
+        });
+        const groupIdsAll = Array.from(groupIdSet.values());
         const currentUserIdStr = currentUserId ? currentUserId.toString() : null;
 
         const latestMsgMatch = {
@@ -157,6 +183,18 @@ const listGroups = async (req, res, next) => {
 
         const latestMsgs = await Message.aggregate([
           { $match: latestMsgMatch },
+          {
+            $project: {
+              groupId: 1,
+              senderId: 1,
+              text: 1,
+              type: 1,
+              createdAt: 1,
+              senderName: 1,
+              isPinned: 1,
+              clientTempId: 1,
+            },
+          },
           { $sort: { createdAt: -1 } },
           {
             $group: {
@@ -218,6 +256,9 @@ const listGroups = async (req, res, next) => {
     const groupsWithMeta = groups.map((g) => {
       const gObj = g.toObject ? g.toObject() : { ...g };
       const gIdStr = g._id.toString();
+      gObj.memberCount = Array.isArray(gObj.studentIds)
+        ? gObj.studentIds.length
+        : (typeof gObj.memberCount === 'number' ? gObj.memberCount : 0);
       gObj.lastMessage = lastMessageMap[gIdStr] || null;
       gObj.unreadCount = unreadMap[gIdStr] || 0;
       return gObj;
@@ -393,7 +434,7 @@ const createGroup = async (req, res, next) => {
  */
 const getGroupById = async (req, res, next) => {
   try {
-    const group = await populateGroup(Group.findById(req.params.id));
+    const group = await populateGroup(Group.findById(req.params.id)).lean();
 
     if (!group) {
       return errorResponse(res, 'Group / Batch not found.', statusCodes.NOT_FOUND);
@@ -1231,6 +1272,7 @@ const sendAnnouncement = async (req, res, next) => {
 
     let notification = null;
     try {
+      const groupAvatar = (group.avatar || group.profilePic || '').toString().trim();
       notification = await Notification.create({
         title: title.trim(),
         message: message.trim(),
@@ -1242,9 +1284,11 @@ const sendAnnouncement = async (req, res, next) => {
         ...(targetUserIds.length > 0 ? { targetUserIds } : {}),
         classId: group._id,
         classTitle: group.title,
+        classAvatar: groupAvatar,
         actionUrl: `/chat/${id}`,
         sentBy: req.user?.name || 'Admin',
         sentAt: new Date(),
+        ...(groupAvatar ? { metadata: { groupAvatar } } : {}),
       });
     } catch (notifErr) {
       console.warn('[Group Announcement Notification Warning]:', notifErr.message);

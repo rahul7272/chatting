@@ -477,20 +477,55 @@ const uploadStream = async (req, res, next) => {
     const filePath = path.join(categoryDir, safeName);
     const writeStream = fs.createWriteStream(filePath);
     let totalBytes = 0;
+    let settled = false;
+
+    const cleanupFile = () => {
+      fs.promises.unlink(filePath).catch(() => {});
+    };
+
+    const failStream = (err, status = statusCodes.INTERNAL_SERVER_ERROR, msg = null) => {
+      if (settled) return;
+      settled = true;
+      writeStream.destroy();
+      cleanupFile();
+      if (!res.headersSent) {
+        if (msg) {
+          return errorResponse(res, msg, status);
+        }
+        return next(err);
+      }
+    };
 
     req.on('data', (chunk) => {
+      if (settled) return;
       totalBytes += chunk.length;
-      writeStream.write(chunk);
+      if (!writeStream.write(chunk)) {
+        req.pause();
+      }
+    });
+
+    writeStream.on('drain', () => {
+      if (!settled && req.readable && req.isPaused()) {
+        req.resume();
+      }
     });
 
     req.on('end', () => {
+      if (settled) return;
       writeStream.end();
-      if (totalBytes <= 0) {
-        try {
-          if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
-        } catch (_) {}
-        return errorResponse(res, 'Uploaded file is empty (0 bytes received).', statusCodes.BAD_REQUEST);
+    });
+
+    writeStream.on('finish', () => {
+      if (settled) return;
+      if (req.aborted || res.writableEnded) {
+        settled = true;
+        cleanupFile();
+        return;
       }
+      if (totalBytes <= 0) {
+        return failStream(null, statusCodes.BAD_REQUEST, 'Uploaded file is empty (0 bytes received).');
+      }
+      settled = true;
       let host = req.get('host') || 'localhost:5000';
       if (process.env.SERVER_HOST) {
         host = process.env.SERVER_HOST.replace(/^https?:\/\//, '');
@@ -512,20 +547,14 @@ const uploadStream = async (req, res, next) => {
       );
     });
 
-    req.on('error', (err) => {
-      writeStream.destroy();
-      try {
-        if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
-      } catch (_) {}
-      next(err);
-    });
-
-    req.on('close', () => {
-      if (!res.writableEnded) {
+    writeStream.on('error', (err) => failStream(err));
+    req.on('error', (err) => failStream(err));
+    req.on('aborted', () => failStream(new Error('Upload aborted by client.')));
+    res.on('close', () => {
+      if (!settled && !res.writableEnded) {
+        settled = true;
         writeStream.destroy();
-        try {
-          if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
-        } catch (_) {}
+        cleanupFile();
       }
     });
   } catch (err) {
