@@ -8,6 +8,7 @@ const Credit = require('../models/Credit');
 const RenewalTask = require('../models/RenewalTask');
 const TeacherLedger = require('../models/TeacherLedger');
 const AuditLog = require('../models/AuditLog');
+const { writeAuditLog } = require('../utils/auditLogger');
 const ClassSessionTopic = require('../models/ClassSessionTopic');
 const TeacherRating = require('../models/TeacherRating');
 const Message = require('../models/Message');
@@ -237,7 +238,7 @@ const markAttendance = async (req, res, next) => {
             if (student) {
               const newBalance = (student.enrolledCreditBalance || 0) + 1;
               student.enrolledCreditBalance = newBalance;
-              await student.save();
+              await student.save({ validateModifiedOnly: true });
 
               await Credit.create({
                 studentId: student._id,
@@ -253,18 +254,15 @@ const markAttendance = async (req, res, next) => {
             await payoutService.reverseTeacherEarning(attendance._id, 'ATTENDANCE_CLEARED_TO_EMPTY');
           }
 
-          if (mongoose.Types.ObjectId.isValid(userId)) {
-            await AuditLog.create({
-              actorId: userId,
-              action: 'ATTENDANCE_CLEARED_TO_EMPTY',
-              entity: 'Attendance',
-              entityId: attendance._id,
-              oldValue: { status: oldStatus, creditDeducted: Boolean(attendance.creditDeducted) },
-              newValue: { status: null, creditDeducted: false, payoutStatus: 'REVERSED' },
-              ipAddress: req.ip || '',
-              userAgent: req.get('user-agent') || '',
-            }).catch(() => null);
-          }
+          await writeAuditLog({
+            req,
+            actorId: userId,
+            action: 'ATTENDANCE_CLEARED_TO_EMPTY',
+            entity: 'Attendance',
+            entityId: attendance._id,
+            oldValue: { status: oldStatus, creditDeducted: Boolean(attendance.creditDeducted) },
+            newValue: { status: null, creditDeducted: false, payoutStatus: 'REVERSED' },
+          });
 
           await Attendance.deleteOne({ _id: attendance._id });
         }
@@ -298,7 +296,7 @@ const markAttendance = async (req, res, next) => {
           if (student) {
             const newBalance = (student.enrolledCreditBalance || 0) - 1;
             student.enrolledCreditBalance = newBalance;
-            await student.save();
+            await student.save({ validateModifiedOnly: true });
 
             await Credit.create({
               studentId: student._id,
@@ -321,18 +319,15 @@ const markAttendance = async (req, res, next) => {
 
             attendance.creditDeducted = true;
 
-            if (mongoose.Types.ObjectId.isValid(userId)) {
-              await AuditLog.create({
-                actorId: userId,
-                action: newStatus === 'PRESENT' ? 'ATTENDANCE_PRESENT_CREDIT_DEDUCTED' : 'ATTENDANCE_ABSENT_CREDIT_DEDUCTED',
-                entity: 'Attendance',
-                entityId: attendance._id,
-                oldValue: { status: oldStatus, creditDeducted: false },
-                newValue: { status: newStatus, creditDeducted: true },
-                ipAddress: req.ip || '',
-                userAgent: req.get('user-agent') || '',
-              }).catch(() => null);
-            }
+            await writeAuditLog({
+              req,
+              actorId: userId,
+              action: newStatus === 'PRESENT' ? 'ATTENDANCE_PRESENT_CREDIT_DEDUCTED' : 'ATTENDANCE_ABSENT_CREDIT_DEDUCTED',
+              entity: 'Attendance',
+              entityId: attendance._id,
+              oldValue: { status: oldStatus, creditDeducted: false },
+              newValue: { status: newStatus, creditDeducted: true },
+            });
           }
         }
         // Case B: Was Deducted -> Now Exempt (e.g. from PRESENT or ABSENT to LEAVE or EXCUSED)
@@ -341,7 +336,7 @@ const markAttendance = async (req, res, next) => {
           if (student) {
             const newBalance = (student.enrolledCreditBalance || 0) + 1;
             student.enrolledCreditBalance = newBalance;
-            await student.save();
+            await student.save({ validateModifiedOnly: true });
 
             await Credit.create({
               studentId: student._id,
@@ -353,18 +348,15 @@ const markAttendance = async (req, res, next) => {
 
             attendance.creditDeducted = false;
 
-            if (mongoose.Types.ObjectId.isValid(userId)) {
-              await AuditLog.create({
-                actorId: userId,
-                action: 'ATTENDANCE_EXEMPT_CREDIT_REFUNDED',
-                entity: 'Attendance',
-                entityId: attendance._id,
-                oldValue: { status: oldStatus, creditDeducted: true },
-                newValue: { status: newStatus, creditDeducted: false },
-                ipAddress: req.ip || '',
-                userAgent: req.get('user-agent') || '',
-              }).catch(() => null);
-            }
+            await writeAuditLog({
+              req,
+              actorId: userId,
+              action: 'ATTENDANCE_EXEMPT_CREDIT_REFUNDED',
+              entity: 'Attendance',
+              entityId: attendance._id,
+              oldValue: { status: oldStatus, creditDeducted: true },
+              newValue: { status: newStatus, creditDeducted: false },
+            });
           }
         }
         // Case C: Between deductibles (PRESENT <-> ABSENT)
@@ -384,8 +376,9 @@ const markAttendance = async (req, res, next) => {
           });
           attendance.payoutCalculated = true;
 
-          if (isCreditExempt(oldStatus) && mongoose.Types.ObjectId.isValid(userId)) {
-            await AuditLog.create({
+          if (isCreditExempt(oldStatus)) {
+            await writeAuditLog({
+              req,
               actorId: userId,
               action: newStatus === 'PRESENT'
                 ? 'ATTENDANCE_MARKED_PRESENT_PAYOUT_GENERATED'
@@ -394,27 +387,22 @@ const markAttendance = async (req, res, next) => {
               entityId: attendance._id,
               oldValue: { status: oldStatus },
               newValue: { status: newStatus, payoutStatus: 'PENDING' },
-              ipAddress: req.ip || '',
-              userAgent: req.get('user-agent') || '',
-            }).catch(() => null);
+            });
           }
         } else if (isNowExempt && isCreditDeductible(oldStatus)) {
           // Switching from PRESENT or ABSENT to LEAVE/EXCUSED: reverse the teacher payout
           await payoutService.reverseTeacherEarning(attendance._id, 'ATTENDANCE_CORRECTION');
           attendance.payoutCalculated = false;
 
-          if (mongoose.Types.ObjectId.isValid(userId)) {
-            await AuditLog.create({
-              actorId: userId,
-              action: 'ATTENDANCE_CORRECTION_PAYOUT_REVERSED',
-              entity: 'Attendance',
-              entityId: attendance._id,
-              oldValue: { status: oldStatus, payoutStatus: 'PENDING' },
-              newValue: { status: newStatus, payoutStatus: 'REVERSED' },
-              ipAddress: req.ip || '',
-              userAgent: req.get('user-agent') || '',
-            }).catch(() => null);
-          }
+          await writeAuditLog({
+            req,
+            actorId: userId,
+            action: 'ATTENDANCE_CORRECTION_PAYOUT_REVERSED',
+            entity: 'Attendance',
+            entityId: attendance._id,
+            oldValue: { status: oldStatus, payoutStatus: 'PENDING' },
+            newValue: { status: newStatus, payoutStatus: 'REVERSED' },
+          });
         }
 
         await attendance.save();
@@ -438,7 +426,7 @@ const markAttendance = async (req, res, next) => {
           if (student) {
             const newBalance = (student.enrolledCreditBalance || 0) - 1;
             student.enrolledCreditBalance = newBalance;
-            await student.save();
+            await student.save({ validateModifiedOnly: true });
 
             await Credit.create({
               studentId: student._id,
@@ -474,20 +462,17 @@ const markAttendance = async (req, res, next) => {
             attendance.payoutCalculated = true;
 
             // Audit log the attendance creation
-            if (mongoose.Types.ObjectId.isValid(userId)) {
-              await AuditLog.create({
-                actorId: userId,
-                action: newStatus === 'PRESENT'
-                  ? 'ATTENDANCE_MARKED_PRESENT_PAYOUT_GENERATED'
-                  : 'ATTENDANCE_MARKED_ABSENT_PAYOUT_GENERATED',
-                entity: 'Attendance',
-                entityId: attendance._id,
-                oldValue: null,
-                newValue: { status: newStatus, creditDeducted: true, payoutStatus: 'PENDING' },
-                ipAddress: req.ip || '',
-                userAgent: req.get('user-agent') || '',
-              }).catch(() => null);
-            }
+            await writeAuditLog({
+              req,
+              actorId: userId,
+              action: newStatus === 'PRESENT'
+                ? 'ATTENDANCE_MARKED_PRESENT_PAYOUT_GENERATED'
+                : 'ATTENDANCE_MARKED_ABSENT_PAYOUT_GENERATED',
+              entity: 'Attendance',
+              entityId: attendance._id,
+              oldValue: null,
+              newValue: { status: newStatus, creditDeducted: true, payoutStatus: 'PENDING' },
+            });
           }
         } else {
           // Approved LEAVE or EXCUSED: 0 credit cut, 0 payout
@@ -1369,18 +1354,15 @@ const updateSessionTopic = async (req, res, next) => {
       });
     }
 
-    if (mongoose.Types.ObjectId.isValid(userId)) {
-      await AuditLog.create({
-        actorId: userId,
-        action: 'ATTENDANCE_SESSION_TOPIC_UPDATED',
-        entity: 'ClassSessionTopic',
-        entityId: savedTopicDoc._id,
-        oldValue: null,
-        newValue: { groupId: gIdStr, classDate: dateOnlyStr, topic: cleanTopic },
-        ipAddress: req.ip || '',
-        userAgent: req.get('user-agent') || '',
-      }).catch(() => null);
-    }
+    await writeAuditLog({
+      req,
+      actorId: userId,
+      action: 'ATTENDANCE_SESSION_TOPIC_UPDATED',
+      entity: 'ClassSessionTopic',
+      entityId: savedTopicDoc._id,
+      oldValue: null,
+      newValue: { groupId: gIdStr, classDate: dateOnlyStr, topic: cleanTopic },
+    });
 
     try {
       const { broadcast } = require('../config/socket');

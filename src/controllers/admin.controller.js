@@ -1,6 +1,8 @@
+const mongoose = require('mongoose');
 const User = require('../models/User');
 const Student = require('../models/Student');
 const Teacher = require('../models/Teacher');
+const Admin = require('../models/Admin');
 const Group = require('../models/Group');
 const Attendance = require('../models/Attendance');
 const RenewalTask = require('../models/RenewalTask');
@@ -253,13 +255,57 @@ const getDashboardStats = async (req, res, next) => {
 const getAuditLogs = async (req, res, next) => {
   try {
     const { page = 1, limit = 50 } = req.query;
-    const skip = (Number(page) - 1) * Number(limit);
+    const lim = Math.min(200, Math.max(1, Number(limit) || 50));
+    const skip = Math.max(0, (Math.max(1, Number(page) || 1) - 1) * lim);
 
-    const logs = await AuditLog.find()
-      .populate('actorId', 'name email role')
+    const rawLogs = await AuditLog.find()
       .sort({ createdAt: -1 })
       .skip(skip)
-      .limit(Number(limit));
+      .limit(lim)
+      .lean();
+
+    const actorObjectIds = [
+      ...new Set(
+        rawLogs
+          .map((l) => (l.actorId !== null && l.actorId !== undefined ? String(l.actorId) : ''))
+          .filter((id) => mongoose.Types.ObjectId.isValid(id))
+      ),
+    ];
+
+    const actorMap = new Map();
+    if (actorObjectIds.length > 0) {
+      const [users, teachers, admins] = await Promise.all([
+        User.find({ _id: { $in: actorObjectIds } }).select('name email role').lean().catch(() => []),
+        Teacher.find({ _id: { $in: actorObjectIds } }).select('name email role').lean().catch(() => []),
+        Admin.find({ _id: { $in: actorObjectIds } }).select('name email role').lean().catch(() => []),
+      ]);
+      users.forEach((u) => actorMap.set(String(u._id), u));
+      teachers.forEach((t) => actorMap.set(String(t._id), t));
+      admins.forEach((a) => actorMap.set(String(a._id), a));
+    }
+
+    const logs = rawLogs.map((log) => {
+      const rawActor = log.actorId !== null && log.actorId !== undefined ? String(log.actorId) : '';
+      const resolvedActor = rawActor ? actorMap.get(rawActor) : null;
+      const actorObj =
+        resolvedActor ||
+        (typeof log.actorId === 'object' && log.actorId !== null && log.actorId.name
+          ? log.actorId
+          : {
+              _id: rawActor || 'SYSTEM',
+              name:
+                log.actorName ||
+                (rawActor === 'dev_admin_id' ? 'Academy Admin' : rawActor || 'System'),
+              email: '',
+              role: log.actorRole || '',
+            });
+      return {
+        ...log,
+        actorId: actorObj,
+        entityId:
+          log.entityId !== null && log.entityId !== undefined ? String(log.entityId) : '',
+      };
+    });
 
     return successResponse(res, { logs }, 'Audit logs retrieved successfully');
   } catch (err) {

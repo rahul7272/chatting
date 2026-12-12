@@ -150,7 +150,7 @@ const adjustCredits = async (req, res, next) => {
     if (feeParsed.provided && feeParsed.valid) {
       student.fee = feeParsed.value;
     }
-    await student.save();
+    await student.save({ validateModifiedOnly: true });
 
     // Keep corresponding account in other collection in sync if exists
     try {
@@ -166,7 +166,7 @@ const adjustCredits = async (req, res, next) => {
         if (feeParsed.provided && feeParsed.valid) {
           otherAccount.fee = feeParsed.value;
         }
-        await otherAccount.save();
+        await otherAccount.save({ validateModifiedOnly: true });
       }
     } catch (_) {}
 

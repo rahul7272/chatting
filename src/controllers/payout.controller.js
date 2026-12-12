@@ -6,6 +6,7 @@ const User = require('../models/User');
 const Group = require('../models/Group');
 const Attendance = require('../models/Attendance');
 const AuditLog = require('../models/AuditLog');
+const { writeAuditLog } = require('../utils/auditLogger');
 const payoutService = require('../services/payout.service');
 const { resolveStudentBillingMetrics } = require('../utils/studentBilling');
 const { successResponse, errorResponse } = require('../utils/response');
@@ -270,13 +271,13 @@ exports.validatePayouts = async (req, res) => {
     const count = result.modifiedCount || result.nModified || 0;
 
     // Audit log
-    await AuditLog.create({
-      actorId: req.user?._id || req.user?.id,
+    await writeAuditLog({
+      req,
       action: 'PAYOUTS_VALIDATED',
       entity: 'TeacherLedger',
-      entityId: (ledgerIds && ledgerIds[0]) || teacherId || 'BATCH_VALIDATE',
+      entityId: (Array.isArray(ledgerIds) && ledgerIds[0]) || teacherId || 'BATCH_VALIDATE',
       newValue: { ledgerIds, teacherId, all, count },
-    }).catch(e => console.warn('Audit log write error:', e.message));
+    });
 
     return successResponse(res, {
       modifiedCount: count,
@@ -320,11 +321,11 @@ exports.processBatchPayout = async (req, res) => {
     });
 
     // Audit log
-    await AuditLog.create({
-      actorId: req.user?._id || req.user?.id,
+    await writeAuditLog({
+      req,
       action: 'PAYOUT_BATCH_PROCESSED',
       entity: 'TeacherLedger',
-      entityId: result.batchId,
+      entityId: result.batchId || payoutBatchId || 'PAYOUT_BATCH',
       newValue: {
         batchId: result.batchId,
         count: result.modifiedCount,
@@ -334,7 +335,7 @@ exports.processBatchPayout = async (req, res) => {
         paymentReference,
         notes,
       },
-    }).catch(e => console.warn('Audit log write error:', e.message));
+    });
 
     return successResponse(res, {
       batchId: result.batchId,
@@ -368,14 +369,14 @@ exports.reversePayout = async (req, res) => {
     const updated = await payoutService.reverseTeacherEarning(ledger.attendanceId, reason);
 
     // Audit log
-    await AuditLog.create({
-      actorId: req.user?._id || req.user?.id,
+    await writeAuditLog({
+      req,
       action: 'PAYOUT_MANUALLY_REVERSED',
       entity: 'TeacherLedger',
       entityId: ledger._id,
       oldValue: { status: ledger.status },
       newValue: { status: 'REVERSED', reason },
-    }).catch(e => console.warn('Audit log write error:', e.message));
+    });
 
     return successResponse(res, updated, 'Payout entry reversed successfully', statusCodes.OK);
   } catch (error) {

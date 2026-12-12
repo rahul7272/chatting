@@ -1,6 +1,7 @@
 const mongoose = require('mongoose');
 const FirebaseConfig = require('../models/FirebaseConfig');
 const AuditLog = require('../models/AuditLog');
+const { writeAuditLog } = require('../utils/auditLogger');
 const {
   loadFirebaseConfigFromDb,
   reloadFirebaseFromConfig,
@@ -226,24 +227,20 @@ const updateAdminFirebaseConfig = async (req, res, next) => {
 
     await reloadFirebaseFromConfig(updated);
 
-    if (req.user?.userId && mongoose.Types.ObjectId.isValid(req.user.userId)) {
-      await AuditLog.create({
-        actorId: req.user.userId,
-        action: 'FIREBASE_CONFIG_UPDATED',
-        entity: 'FirebaseConfig',
-        entityId: updated._id,
-        oldValue: {
-          serviceProjectId: existingSa.projectId || '',
-          clientProjectId: existingCc.projectId || '',
-        },
-        newValue: {
-          serviceProjectId: nextServiceAccount.projectId || '',
-          clientProjectId: nextClientConfig.projectId || '',
-        },
-        ipAddress: req.ip || '',
-        userAgent: req.get?.('user-agent') || '',
-      }).catch(() => {});
-    }
+    await writeAuditLog({
+      req,
+      action: 'FIREBASE_CONFIG_UPDATED',
+      entity: 'FirebaseConfig',
+      entityId: updated._id,
+      oldValue: {
+        serviceProjectId: existingSa.projectId || '',
+        clientProjectId: existingCc.projectId || '',
+      },
+      newValue: {
+        serviceProjectId: nextServiceAccount.projectId || '',
+        clientProjectId: nextClientConfig.projectId || '',
+      },
+    });
 
     try {
       broadcast('firebase_config_updated', FirebaseConfig.toPublicClientJson(updated));

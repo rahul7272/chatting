@@ -17,7 +17,7 @@ class CreditService {
 
     const newBalance = (student.enrolledCreditBalance || 0) - 1;
     student.enrolledCreditBalance = newBalance;
-    await student.save();
+    await student.save({ validateModifiedOnly: true });
 
     await Credit.create({
       studentId: student._id,
@@ -48,7 +48,7 @@ class CreditService {
 
     const newBalance = (student.enrolledCreditBalance || 0) + Number(delta);
     student.enrolledCreditBalance = newBalance;
-    await student.save();
+    await student.save({ validateModifiedOnly: true });
 
     const record = await Credit.create({
       studentId,
