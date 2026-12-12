@@ -18,6 +18,7 @@ const {
   resolveValidTimeZone,
   getZonedDateParts,
   getBatchDayIndices,
+  computeEndedClassOccurrence,
   computeNextClassOccurrence,
 } = require('../utils/classScheduleTime');
 
@@ -541,6 +542,18 @@ const ALERT_WINDOW_SPECS = {
     defaultMessage: (g) =>
       `Your live music session for ${g.title} starts in 5 minutes. Tap "Join Now" to enter the classroom.`,
   },
+  CLASS_END: {
+    callType: 'CLASS_ENDED_RATING',
+    standardType: 'CLASS_ENDED_RATING',
+    priority: 'STANDARD',
+    titleKey: 'classEndTitle',
+    messageKey: 'classEndMessage',
+    label: 'Post-Class Rating Prompt',
+    defaultCallTitle: (g) => `⭐ Live Class Ended: Rate ${g.title}`,
+    defaultStdTitle: (g) => `⭐ How was today's class? Rate ${g.teacherName || g.title}`,
+    defaultMessage: (g) =>
+      `Your live class for ${g.title} has finished. Tap to rate your teacher (1–5 stars) and share quick feedback!`,
+  },
 };
 
 const _resolveGroupAvatar = (group) => (group?.avatar || group?.profilePic || '').toString().trim();
@@ -675,14 +688,21 @@ const triggerClassAlerts = async (req, res, next) => {
       if ((t5Allowed && diffMinutes >= 4 && diffMinutes <= 6) || requestedTestType === 'T-5') {
         matchedWindows.push('T-5M');
       }
+      if (
+        (settings.classAlertsEnabled && computeEndedClassOccurrence(group, now, tz)) ||
+        requestedTestType === 'CLASS_END'
+      ) {
+        matchedWindows.push('CLASS_END');
+      }
 
       if (matchedWindows.length === 0) continue;
 
       const { recipientsCount } = _resolveGroupRecipientBreakdown(group);
-      const useCallAlert =
+      const useCallAlertForSchedule =
         settings.callAlertSoundEnabled !== false && batchAlertSettings.callAlertMode !== false;
 
       for (const windowKey of matchedWindows) {
+        const useCallAlert = windowKey === 'CLASS_END' ? false : useCallAlertForSchedule;
         // Atomic deduplication: reserve unique { groupId, occurrenceDateKey, alertWindow } slot
         const claimedSlot = await AlertDispatchLog.claimDispatchSlot({
           groupId: group._id,
@@ -749,6 +769,19 @@ const triggerClassAlerts = async (req, res, next) => {
                   groupId: group._id,
                   title: group.title,
                   meetUrl: payload.meetLink,
+                  alertType: payload.type,
+                },
+                group._id.toString()
+              );
+            } else if (windowKey === 'CLASS_END') {
+              broadcast(
+                'class_ended',
+                {
+                  groupId: group._id,
+                  batchTitle: group.title,
+                  teacherId: group.teacherId || null,
+                  teacherName: group.teacherName || 'Teacher',
+                  sessionDateKey: zonedNow.dateKey,
                   alertType: payload.type,
                 },
                 group._id.toString()

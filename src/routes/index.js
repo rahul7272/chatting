@@ -16,6 +16,8 @@ const uploadRoutes = require('./upload.routes');
 const appRoutes = require('./app.routes');
 const syncRoutes = require('./sync.routes');
 const payoutRoutes = require('./payout.routes');
+const ratingRoutes = require('./rating.routes');
+const reportRoutes = require('./report.routes');
 
 router.use('/auth', authRoutes);
 router.use('/users', userRoutes);
@@ -28,6 +30,8 @@ router.use('/chat', chatRoutes);
 router.use('/attendance', attendanceRoutes);
 router.use('/credits', creditRoutes);
 router.use('/payouts', payoutRoutes);
+router.use('/ratings', ratingRoutes);
+router.use('/reports', reportRoutes);
 router.use('/admin', adminRoutes);
 router.use('/notifications', notificationRoutes);
 router.use('/upload', uploadRoutes);

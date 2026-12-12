@@ -347,8 +347,18 @@ const createGroup = async (req, res, next) => {
       return errorResponse(res, `Batch Code "${code}" is already in use. Please use a unique code.`, statusCodes.CONFLICT);
     }
 
-    const rawTeacherIds = Array.isArray(req.body.teacherIds) ? req.body.teacherIds : (teacherId ? [teacherId] : []);
-    const initialTeacherId = teacherId || (rawTeacherIds.length > 0 ? rawTeacherIds[0] : null);
+    const incomingTeacherIds = Array.isArray(req.body.teacherIds)
+      ? req.body.teacherIds.filter((t) => mongoose.Types.ObjectId.isValid(t)).map((t) => t.toString())
+      : [];
+    const initialTeacherId =
+      (teacherId && mongoose.Types.ObjectId.isValid(teacherId) ? teacherId.toString() : null) ||
+      (incomingTeacherIds.length > 0 ? incomingTeacherIds[0] : null);
+    const rawTeacherIds = Array.from(
+      new Set([
+        ...(initialTeacherId ? [initialTeacherId] : []),
+        ...incomingTeacherIds,
+      ])
+    );
 
     let resolvedTeacherName = teacherName;
     if (initialTeacherId) {
@@ -495,6 +505,59 @@ const updateGroup = async (req, res, next) => {
         ...group.chatSettings.toObject(),
         ...updates.chatSettings,
       };
+    }
+
+    // Item 54: Support updating Primary Teacher + Multiple Co-Teachers from Group Edit Modal
+    if (updates.teacherIds !== undefined || updates.teacherId !== undefined) {
+      const oldIds = (group.teacherIds || []).map((t) => (t?._id || t).toString());
+      let nextIds = Array.isArray(updates.teacherIds)
+        ? updates.teacherIds
+            .map((t) => (t?._id || t || '').toString())
+            .filter((tid) => mongoose.Types.ObjectId.isValid(tid))
+        : [...oldIds];
+
+      let nextPrimary =
+        updates.teacherId !== undefined
+          ? (updates.teacherId && mongoose.Types.ObjectId.isValid(updates.teacherId.toString())
+              ? updates.teacherId.toString()
+              : null)
+          : (group.teacherId ? group.teacherId.toString() : null);
+
+      if (nextPrimary && !nextIds.includes(nextPrimary)) {
+        nextIds.unshift(nextPrimary);
+      } else if (!nextPrimary && nextIds.length > 0) {
+        nextPrimary = nextIds[0];
+      }
+      nextIds = Array.from(new Set(nextIds));
+
+      let resolvedPrimaryName = updates.teacherName || '';
+      if (nextPrimary) {
+        const leadDoc =
+          (await Teacher.findById(nextPrimary).select('name').lean().catch(() => null)) ||
+          (await User.findById(nextPrimary).select('name').lean().catch(() => null));
+        if (leadDoc?.name) resolvedPrimaryName = leadDoc.name;
+      } else {
+        resolvedPrimaryName = '';
+      }
+
+      for (const tid of nextIds) {
+        if (!oldIds.includes(tid)) {
+          const doc =
+            (await Teacher.findById(tid).select('name').lean().catch(() => null)) ||
+            (await User.findById(tid).select('name').lean().catch(() => null));
+          group.teacherHistory.push({
+            teacherId: tid,
+            teacherName: doc?.name || 'Teacher',
+            assignedAt: new Date(),
+            assignedBy: req.user?.name || 'Admin',
+            reason: 'Updated via Batch Settings (Multi-Teacher)',
+          });
+        }
+      }
+
+      group.teacherIds = nextIds;
+      group.teacherId = nextPrimary || null;
+      group.teacherName = resolvedPrimaryName;
     }
 
     // Log update activity

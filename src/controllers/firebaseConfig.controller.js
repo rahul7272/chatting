@@ -5,6 +5,7 @@ const {
   loadFirebaseConfigFromDb,
   reloadFirebaseFromConfig,
   getFirebaseStatus,
+  _normalizeSha1HexList,
   _normalizeServiceAccount,
   _extractClientFromGoogleServices,
 } = require('../config/firebase');
@@ -131,6 +132,13 @@ const updateAdminFirebaseConfig = async (req, res, next) => {
           existingCc.android?.packageName ??
           ''
         ).trim(),
+        registeredSha1s: _normalizeSha1HexList(
+          incomingCc.android?.registeredSha1s !== undefined
+            ? incomingCc.android.registeredSha1s
+            : gsExtracted.android?.registeredSha1s !== undefined
+              ? gsExtracted.android.registeredSha1s
+              : existingCc.android?.registeredSha1s
+        ),
       },
       ios: {
         apiKey: (incomingCc.ios?.apiKey ?? existingCc.ios?.apiKey ?? '').trim(),

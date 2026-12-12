@@ -4,7 +4,8 @@ const jwtHelper = require('../utils/jwtHelper');
 const Student = require('../models/Student');
 const Teacher = require('../models/Teacher');
 const env = require('../config/env');
-const { verifyFirebaseIdToken } = require('../config/firebase');
+const { verifyGoogleOrFirebaseToken } = require('../config/firebase');
+const logger = require('../utils/logger');
 const otpService = require('../services/otp.service');
 const authService = require('../services/auth.service');
 const fcmService = require('../services/fcm.service');
@@ -276,8 +277,13 @@ const googleAuth = async (req, res, next) => {
     if (idToken) {
       let decoded;
       try {
-        decoded = await verifyFirebaseIdToken(idToken);
+        decoded = await verifyGoogleOrFirebaseToken(idToken);
       } catch (tokenErr) {
+        logger.warn('[GoogleAuth] ID token verification failed', {
+          reason: tokenErr?.message || 'unknown_error',
+          code: tokenErr?.code || tokenErr?.name || 'TOKEN_VERIFY_ERROR',
+          role: targetRole,
+        });
         return errorResponse(
           res,
           'Invalid or expired Google authentication token. Please sign in again.',

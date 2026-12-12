@@ -8,9 +8,11 @@ const { ROLES } = require('../constants/roles');
 router.get('/', authenticate, authorize([ROLES.ADMIN, ROLES.MANAGER]), userController.listUsers);
 router.post('/', authenticate, authorize([ROLES.ADMIN, ROLES.MANAGER]), userController.createUser);
 
-// Authenticated user self profile endpoints
+// Authenticated user self profile & chat-label endpoints
 router.get('/profile/me', authenticate, userController.getMyProfile);
 router.patch('/profile/me', authenticate, userController.updateProfile);
+router.get('/profile/me/chat-labels', authenticate, userController.getMyChatLabels);
+router.put('/profile/me/chat-labels', authenticate, userController.updateMyChatLabels);
 
 router.get('/:id', authenticate, userController.getUserById);
 router.patch('/:id', authenticate, authorize([ROLES.ADMIN, ROLES.MANAGER]), userController.updateUser);

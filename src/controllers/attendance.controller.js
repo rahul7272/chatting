@@ -8,6 +8,9 @@ const Credit = require('../models/Credit');
 const RenewalTask = require('../models/RenewalTask');
 const TeacherLedger = require('../models/TeacherLedger');
 const AuditLog = require('../models/AuditLog');
+const ClassSessionTopic = require('../models/ClassSessionTopic');
+const TeacherRating = require('../models/TeacherRating');
+const Message = require('../models/Message');
 const { successResponse, errorResponse } = require('../utils/response');
 const statusCodes = require('../constants/statusCodes');
 const { ROLES } = require('../constants/roles');
@@ -55,6 +58,29 @@ const parseStartTime = (timeStr) => {
 // Exempt: LEAVE and EXCUSED (approved leaves) do NOT deduct credits (0 deduction)
 const isCreditDeductible = (st) => st === 'PRESENT' || st === 'ABSENT';
 const isCreditExempt = (st) => st === 'LEAVE' || st === 'EXCUSED';
+const isClearAttendanceStatus = (st) => {
+  if (st === null || st === undefined) return true;
+  const normalized = String(st).trim().toUpperCase();
+  return (
+    normalized === '' ||
+    normalized === 'EMPTY' ||
+    normalized === 'UNMARKED' ||
+    normalized === 'CLEAR' ||
+    normalized === 'NULL'
+  );
+};
+const isSupportedMarkedStatus = (st) => isCreditDeductible(st) || isCreditExempt(st);
+const isTeacherAssignedToGroup = (group, userId) => {
+  if (!group || !userId) return false;
+  const uid = userId.toString();
+  if (group.teacherId && group.teacherId.toString() === uid) return true;
+  for (const field of ['teachers', 'teacherIds', 'instructors']) {
+    if (Array.isArray(group[field]) && group[field].some((t) => (t?._id || t || '').toString() === uid)) {
+      return true;
+    }
+  }
+  return false;
+};
 
 /**
  * 1. Mark or Update Attendance (Teacher or Admin)
@@ -63,14 +89,20 @@ const isCreditExempt = (st) => st === 'LEAVE' || st === 'EXCUSED';
  */
 const markAttendance = async (req, res, next) => {
   try {
-    const { groupId, classDate, records } = req.body;
-    // records: [{ studentId, status: 'PRESENT' | 'ABSENT' | 'EXCUSED', remarks }]
+    const { groupId, classDate, records, clearStudentIds = [] } = req.body;
+    // records: [{ studentId, status: 'PRESENT' | 'ABSENT' | 'LEAVE' | 'EXCUSED' | null, remarks }]
     const userId = req.user.userId;
     const userRole = (req.user.role || '').toUpperCase();
 
-    if (!groupId || !classDate || !Array.isArray(records)) {
+    if (!groupId || !classDate || (!Array.isArray(records) && !Array.isArray(clearStudentIds))) {
       return errorResponse(res, 'groupId, classDate, and records array are required.', statusCodes.BAD_REQUEST);
     }
+    const normalizedInputRecords = [
+      ...(Array.isArray(records) ? records : []),
+      ...(Array.isArray(clearStudentIds)
+        ? clearStudentIds.map((studentId) => ({ studentId, status: null }))
+        : []),
+    ];
 
     const group = await Group.findById(groupId);
     if (!group) {
@@ -89,9 +121,7 @@ const markAttendance = async (req, res, next) => {
     const isTeacher = userRole === ROLES.TEACHER;
     if (isTeacher) {
       // 1. Verify batch teacher assignment authorization (Anti-IDOR)
-      const isAssigned = (group.teacherId && group.teacherId.toString() === userId.toString()) ||
-        (Array.isArray(group.teachers) && group.teachers.some(t => (t._id || t).toString() === userId.toString()));
-      if (!isAssigned) {
+      if (!isTeacherAssignedToGroup(group, userId)) {
         return errorResponse(res, 'Access denied: You are not assigned as the instructor for this batch.', statusCodes.FORBIDDEN);
       }
 
@@ -143,14 +173,41 @@ const markAttendance = async (req, res, next) => {
       }
     }
 
-    const teacherId = group.teacherId || userId;
+    const teacherId =
+      userRole === ROLES.TEACHER
+        ? userId
+        : (req.body.teacherId || group.teacherId || userId);
+    const rawTopicInput = req.body.topic !== undefined ? req.body.topic : req.body.syllabusTopic;
+    const hasTopicInput = rawTopicInput !== undefined;
+    const gIdStrRoot = groupId.toString();
+    const gIdObjRoot = mongoose.Types.ObjectId.isValid(gIdStrRoot) ? new mongoose.Types.ObjectId(gIdStrRoot) : null;
+    const existingTopicDoc = hasTopicInput
+      ? null
+      : await ClassSessionTopic.findOne({
+          groupId: { $in: gIdObjRoot ? [gIdStrRoot, gIdObjRoot] : [gIdStrRoot] },
+          classDateKey: dateOnlyStr,
+        })
+          .lean()
+          .catch(() => null);
+    const sessionTopic = hasTopicInput
+      ? String(rawTopicInput || '').trim().slice(0, 600)
+      : (existingTopicDoc?.topic || '');
     const processedRecords = [];
+    const clearedStudentIds = [];
 
-    for (const item of records) {
-      if (!item.studentId || !item.status) continue;
+    for (const item of normalizedInputRecords) {
+      if (!item || !item.studentId) continue;
 
       const studentId = item.studentId;
-      const newStatus = item.status.toUpperCase();
+      const shouldClear = isClearAttendanceStatus(item.status);
+      const newStatus = shouldClear ? null : String(item.status).trim().toUpperCase();
+      if (!shouldClear && !isSupportedMarkedStatus(newStatus)) {
+        return errorResponse(
+          res,
+          `Invalid attendance status "${item.status}". Allowed values: PRESENT, ABSENT, LEAVE, EXCUSED, or empty to clear.`,
+          statusCodes.BAD_REQUEST
+        );
+      }
       const remarks = item.remarks || '';
 
       const sIdStr = studentId.toString();
@@ -172,6 +229,49 @@ const markAttendance = async (req, res, next) => {
         classDate: { $gte: startOfDay, $lte: endOfDay },
       });
 
+      if (shouldClear) {
+        if (attendance) {
+          const oldStatus = attendance.status;
+          if (attendance.creditDeducted) {
+            const student = await findStudent(studentId);
+            if (student) {
+              const newBalance = (student.enrolledCreditBalance || 0) + 1;
+              student.enrolledCreditBalance = newBalance;
+              await student.save();
+
+              await Credit.create({
+                studentId: student._id,
+                delta: +1,
+                resultingBalance: newBalance,
+                reason: 'ATTENDANCE_CORRECTION',
+                referenceId: attendance._id,
+              });
+            }
+          }
+
+          if (attendance.payoutCalculated || isCreditDeductible(oldStatus)) {
+            await payoutService.reverseTeacherEarning(attendance._id, 'ATTENDANCE_CLEARED_TO_EMPTY');
+          }
+
+          if (mongoose.Types.ObjectId.isValid(userId)) {
+            await AuditLog.create({
+              actorId: userId,
+              action: 'ATTENDANCE_CLEARED_TO_EMPTY',
+              entity: 'Attendance',
+              entityId: attendance._id,
+              oldValue: { status: oldStatus, creditDeducted: Boolean(attendance.creditDeducted) },
+              newValue: { status: null, creditDeducted: false, payoutStatus: 'REVERSED' },
+              ipAddress: req.ip || '',
+              userAgent: req.get('user-agent') || '',
+            }).catch(() => null);
+          }
+
+          await Attendance.deleteOne({ _id: attendance._id });
+        }
+        clearedStudentIds.push(sIdStr);
+        continue;
+      }
+
       if (attendance) {
         // UPDATE existing record
         const oldStatus = attendance.status;
@@ -182,6 +282,9 @@ const markAttendance = async (req, res, next) => {
         attendance.status = newStatus;
         attendance.remarks = remarks;
         attendance.markedBy = userId;
+        if (hasTopicInput || (sessionTopic && !attendance.topic)) {
+          attendance.topic = sessionTopic;
+        }
 
         // Ensure active teacher attribution is permanently stored on Attendance record
         if (!attendance.teacherId && teacherId) {
@@ -326,6 +429,7 @@ const markAttendance = async (req, res, next) => {
           status: newStatus,
           markedBy: userId,
           remarks,
+          topic: sessionTopic,
         });
 
         // If PRESENT or ABSENT: cut 1 credit from student
@@ -396,6 +500,27 @@ const markAttendance = async (req, res, next) => {
       }
     }
 
+    if (hasTopicInput) {
+      await ClassSessionTopic.findOneAndUpdate(
+        {
+          groupId: gIdObjRoot || gIdStrRoot,
+          classDateKey: dateOnlyStr,
+        },
+        {
+          $set: {
+            groupId: gIdObjRoot || gIdStrRoot,
+            classDate: normalizedClassDate,
+            classDateKey: dateOnlyStr,
+            teacherId,
+            topic: sessionTopic,
+            updatedBy: userId,
+            updatedByName: req.user?.name || 'Teacher',
+          },
+        },
+        { upsert: true, new: true }
+      ).catch(() => null);
+    }
+
     // Dispatch Native Push Notifications (FCM) to marked students
     try {
       for (const rec of processedRecords) {
@@ -411,16 +536,24 @@ const markAttendance = async (req, res, next) => {
     // Dispatch real-time WebSocket events to update all student dashboards and profiles instantly
     try {
       const { broadcast, broadcastToUsers } = require('../config/socket');
-      const studentIdsList = processedRecords.map((r) => r.studentId?.toString()).filter(Boolean);
+      const studentIdsList = [
+        ...new Set([
+          ...processedRecords.map((r) => r.studentId?.toString()).filter(Boolean),
+          ...clearedStudentIds,
+        ]),
+      ];
       broadcast('attendance_updated', {
         groupId: groupId.toString(),
         classDate: dateOnlyStr,
         recordsCount: processedRecords.length,
+        clearedCount: clearedStudentIds.length,
+        topic: sessionTopic,
       }, groupId.toString());
       if (studentIdsList.length > 0) {
         broadcastToUsers('attendance_updated', {
           groupId: groupId.toString(),
           classDate: dateOnlyStr,
+          topic: sessionTopic,
         }, studentIdsList);
       }
     } catch (_) {}
@@ -428,23 +561,30 @@ const markAttendance = async (req, res, next) => {
     const presentCount = processedRecords.filter((r) => r.status === 'PRESENT').length;
     const absentCount = processedRecords.filter((r) => r.status === 'ABSENT').length;
     const leaveCount = processedRecords.filter((r) => r.status === 'LEAVE' || r.status === 'EXCUSED').length;
+    const clearedCount = clearedStudentIds.length;
     const totalCount = processedRecords.length;
 
     return successResponse(
       res,
       {
         records: processedRecords,
+        clearedStudentIds,
         classDate: dateOnlyStr,
+        topic: sessionTopic,
         summary: {
           presentCount,
           absentCount,
           leaveCount,
+          clearedCount,
           totalCount,
           classDate: dateOnlyStr,
           batchTitle: group.title,
+          topic: sessionTopic,
         },
       },
-      `Attendance marked successfully: ${presentCount} Present, ${absentCount} Absent, ${leaveCount} Leave (${totalCount} total).`
+      totalCount === 0 && clearedCount > 0
+        ? `Attendance cleared back to empty for ${clearedCount} student(s).`
+        : `Attendance marked successfully: ${presentCount} Present, ${absentCount} Absent, ${leaveCount} Leave (${totalCount} total).`
     );
   } catch (err) {
     next(err);
@@ -528,6 +668,23 @@ const getGroupAttendance = async (req, res, next) => {
       .sort({ classDate: -1 })
       .lean();
 
+    const topicQuery = { groupId: { $in: gIdCandidates } };
+    if (date) {
+      const parsed = new Date(date);
+      if (!isNaN(parsed.getTime())) {
+        topicQuery.classDateKey = parsed.toISOString().split('T')[0];
+      }
+    }
+    const topicDocs = await ClassSessionTopic.find(topicQuery).lean().catch(() => []);
+    const topicByDate = {};
+    for (const td of topicDocs) {
+      if (td?.classDateKey) {
+        topicByDate[td.classDateKey] = td.topic || '';
+      }
+    }
+    const requestedDateKey = date && !isNaN(new Date(date).getTime()) ? new Date(date).toISOString().split('T')[0] : null;
+    const sessionTopic = requestedDateKey ? (topicByDate[requestedDateKey] || '') : '';
+
     // Map history and reliably resolve student and markedBy details
     const history = await Promise.all(
       rawHistory.map(async (rec) => {
@@ -574,6 +731,7 @@ const getGroupAttendance = async (req, res, next) => {
           }
         }
 
+        const recDateKey = rec.classDate ? new Date(rec.classDate).toISOString().split('T')[0] : '';
         return {
           ...rec,
           id: (rec._id || '').toString(),
@@ -581,6 +739,7 @@ const getGroupAttendance = async (req, res, next) => {
           studentId: stObj,
           markedBy: markedByObj,
           creditDeducted: Boolean(rec.creditDeducted),
+          topic: rec.topic || topicByDate[recDateKey] || '',
         };
       })
     );
@@ -608,6 +767,7 @@ const getGroupAttendance = async (req, res, next) => {
         students: resolvedStudents,
         studentIds: resolvedStudents,
       },
+      sessionTopic,
       history,
     });
   } catch (err) {
@@ -664,10 +824,15 @@ const getMyAttendance = async (req, res, next) => {
     }
 
     // Fetch all groups where student is enrolled (handling both ObjectId and string studentIds)
-    const enrolledGroups = await mongoose.connection.db
-      .collection('groups')
-      .find({ studentIds: { $in: candidateStudentIds }, isActive: { $ne: false } })
-      .toArray();
+    const enrolledGroups = mongoose.connection?.db
+      ? await mongoose.connection.db
+          .collection('groups')
+          .find({ studentIds: { $in: candidateStudentIds }, isActive: { $ne: false } })
+          .toArray()
+      : await Group.find({
+          studentIds: { $in: candidateStudentIds },
+          isActive: { $ne: false },
+        }).lean();
 
     // Map each batch with its complete attendance details
     const batchMap = {};
@@ -697,6 +862,26 @@ const getMyAttendance = async (req, res, next) => {
       };
     });
 
+    // Load canonical session topics for all student groups
+    const studentGroupKeys = Object.keys(batchMap);
+    const topicLookupMap = {};
+    if (studentGroupKeys.length > 0) {
+      const groupIdCands = [];
+      for (const k of studentGroupKeys) {
+        groupIdCands.push(k);
+        if (mongoose.Types.ObjectId.isValid(k)) groupIdCands.push(new mongoose.Types.ObjectId(k));
+      }
+      const topicRows = await ClassSessionTopic.find({ groupId: { $in: groupIdCands } })
+        .lean()
+        .catch(() => []);
+      for (const tr of topicRows) {
+        const gKey = tr.groupId?.toString() || '';
+        if (gKey && tr.classDateKey) {
+          topicLookupMap[`${gKey}_${tr.classDateKey}`] = tr.topic || '';
+        }
+      }
+    }
+
     records.forEach((r) => {
       if (!r.groupId) return;
       const gId = (r.groupId._id || r.groupId).toString();
@@ -725,6 +910,10 @@ const getMyAttendance = async (req, res, next) => {
       }
 
       const b = batchMap[gId];
+      const recDateKey = r.classDate ? new Date(r.classDate).toISOString().split('T')[0] : '';
+      const resolvedTopic = r.topic || (recDateKey ? topicLookupMap[`${gId}_${recDateKey}`] || '' : '');
+      r.topic = resolvedTopic;
+
       b.totalClasses += 1;
       if (r.status === 'PRESENT') b.presentCount += 1;
       else if (r.status === 'ABSENT') b.absentCount += 1;
@@ -738,6 +927,7 @@ const getMyAttendance = async (req, res, next) => {
         classDate: r.classDate,
         status: r.status,
         remarks: r.remarks || '',
+        topic: resolvedTopic,
         teacherName: r.teacherId?.name || r.groupId?.teacherName || 'Teacher',
         teacherAvatar: r.teacherId?.avatarUrl || '',
         batchTitle: r.groupId?.title || b.title,
@@ -809,13 +999,30 @@ const getAdminOverview = async (req, res, next) => {
       }
     }
 
-    const records = await Attendance.find(query)
+    const rawRecords = await Attendance.find(query)
       .populate('studentId', 'name phoneNumber email avatarUrl enrolledCreditBalance')
       .populate('groupId', 'title code subject teacherName avatar avatarUrl profilePic icon')
       .populate('teacherId', 'name avatarUrl phoneNumber')
       .populate('markedBy', 'name role')
       .sort({ classDate: -1 })
-      .limit(1000);
+      .limit(1000)
+      .lean();
+
+    const adminTopicRows = await ClassSessionTopic.find({}).lean().catch(() => []);
+    const adminTopicMap = {};
+    for (const tr of adminTopicRows) {
+      if (tr?.groupId && tr?.classDateKey) {
+        adminTopicMap[`${tr.groupId.toString()}_${tr.classDateKey}`] = tr.topic || '';
+      }
+    }
+    const records = rawRecords.map((r) => {
+      const gId = (r.groupId?._id || r.groupId || '').toString();
+      const dKey = r.classDate ? new Date(r.classDate).toISOString().split('T')[0] : '';
+      return {
+        ...r,
+        topic: r.topic || adminTopicMap[`${gId}_${dKey}`] || '',
+      };
+    });
 
     // Calculate aggregated metrics
     const totalRecords = records.length;
@@ -873,8 +1080,17 @@ const getTeacherHistory = async (req, res, next) => {
     if (userRole === ROLES.TEACHER) {
       groupFilter = {
         $or: [
-          ...(userIdObj ? [{ teacherId: userIdObj }, { instructors: userIdObj }] : []),
-          { teacherName: req.user.name || '' },
+          ...(userIdObj
+            ? [
+                { teacherId: userIdObj },
+                { teachers: userIdObj },
+                { teacherIds: userIdObj },
+                { instructors: userIdObj },
+              ]
+            : []),
+          { teachers: userId },
+          { teacherIds: userId },
+          ...(req.user.name ? [{ teacherName: req.user.name }] : []),
         ],
       };
     }
@@ -900,6 +1116,45 @@ const getTeacherHistory = async (req, res, next) => {
       .populate('markedBy', 'name role')
       .sort({ classDate: -1, createdAt: -1 });
 
+    const [topicDocs, ratingDocs] = await Promise.all([
+      groupIds.length > 0
+        ? ClassSessionTopic.find({
+            groupId: {
+              $in: groupIds.flatMap((id) => [id, id.toString()]),
+            },
+          })
+            .lean()
+            .catch(() => [])
+        : [],
+      groupIds.length > 0
+        ? TeacherRating.find({
+            groupId: {
+              $in: groupIds.flatMap((id) => [id, id.toString()]),
+            },
+          })
+            .lean()
+            .catch(() => [])
+        : [],
+    ]);
+
+    const topicBySession = new Map();
+    for (const td of topicDocs) {
+      if (td?.groupId && td?.classDateKey) {
+        topicBySession.set(`${td.groupId.toString()}_${td.classDateKey}`, td.topic || '');
+      }
+    }
+
+    const ratingsBySession = new Map();
+    for (const rt of ratingDocs) {
+      if (rt?.groupId && rt?.sessionDateKey) {
+        const key = `${rt.groupId.toString()}_${rt.sessionDateKey}`;
+        const bucket = ratingsBySession.get(key) || { sum: 0, count: 0 };
+        bucket.sum += Number(rt.rating) || 0;
+        bucket.count += 1;
+        ratingsBySession.set(key, bucket);
+      }
+    }
+
     // Group individual student records into class session summaries: key = groupId + '_' + dateStr
     const sessionMap = new Map();
     const todayStr = new Date().toISOString().split('T')[0];
@@ -916,6 +1171,7 @@ const getTeacherHistory = async (req, res, next) => {
         const recMidnight = new Date(`${dateStr}T00:00:00.000Z`);
         const diffDays = Math.round((todayMidnight.getTime() - recMidnight.getTime()) / (1000 * 3600 * 24));
         const isEditable = diffDays >= -1 && diffDays <= 2;
+        const ratingBucket = ratingsBySession.get(key);
 
         sessionMap.set(key, {
           groupId: gId,
@@ -929,6 +1185,12 @@ const getTeacherHistory = async (req, res, next) => {
           isEditable,
           isToday: diffDays === 0,
           isYesterday: diffDays === 1,
+          topic: topicBySession.get(key) || rec.topic || '',
+          ratingCount: ratingBucket ? ratingBucket.count : 0,
+          averageRating:
+            ratingBucket && ratingBucket.count > 0
+              ? Number((ratingBucket.sum / ratingBucket.count).toFixed(1))
+              : 0,
           presentCount: 0,
           absentCount: 0,
           excusedCount: 0,
@@ -941,6 +1203,9 @@ const getTeacherHistory = async (req, res, next) => {
       }
 
       const session = sessionMap.get(key);
+      if (!session.topic && rec.topic) {
+        session.topic = rec.topic;
+      }
       session.totalMarked += 1;
       if (rec.status === 'PRESENT') session.presentCount += 1;
       else if (rec.status === 'ABSENT') session.absentCount += 1;
@@ -955,6 +1220,7 @@ const getTeacherHistory = async (req, res, next) => {
         studentAvatar: rec.studentId?.avatarUrl || '',
         status: rec.status,
         remarks: rec.remarks || '',
+        topic: session.topic || rec.topic || '',
       });
     }
 
@@ -971,7 +1237,9 @@ const getTeacherHistory = async (req, res, next) => {
           presentCount: s.presentCount,
           absentCount: s.absentCount,
           excusedCount: s.excusedCount,
+          leaveCount: s.leaveCount,
           totalMarked: s.totalMarked,
+          topic: s.topic || '',
         };
       }
     }
@@ -987,8 +1255,169 @@ const getTeacherHistory = async (req, res, next) => {
   }
 };
 
+/**
+ * 6. Save / update today's Class Syllabus / Topic Taught on the same Attendance workflow page
+ * PATCH /api/v1/attendance/session-topic
+ */
+const updateSessionTopic = async (req, res, next) => {
+  try {
+    const { groupId, classDate, topic, shareToChat = false } = req.body;
+    const userId = req.user.userId;
+    const userRole = (req.user.role || '').toUpperCase();
+
+    if (!groupId || !classDate || topic === undefined) {
+      return errorResponse(
+        res,
+        'groupId, classDate, and topic are required.',
+        statusCodes.BAD_REQUEST
+      );
+    }
+
+    const group = await Group.findById(groupId);
+    if (!group) {
+      return errorResponse(res, 'Target group / batch not found.', statusCodes.NOT_FOUND);
+    }
+
+    const parsedDate = new Date(classDate);
+    if (isNaN(parsedDate.getTime())) {
+      return errorResponse(res, 'Invalid classDate format provided.', statusCodes.BAD_REQUEST);
+    }
+    const dateOnlyStr = parsedDate.toISOString().split('T')[0];
+    const normalizedClassDate = new Date(`${dateOnlyStr}T00:00:00.000Z`);
+
+    if (userRole === ROLES.TEACHER) {
+      if (!isTeacherAssignedToGroup(group, userId)) {
+        return errorResponse(
+          res,
+          'Access denied: You are not assigned as the instructor for this batch.',
+          statusCodes.FORBIDDEN
+        );
+      }
+
+      const todayStr = new Date().toISOString().split('T')[0];
+      const todayDate = new Date(`${todayStr}T00:00:00.000Z`);
+      const diffDays = Math.round(
+        (todayDate.getTime() - normalizedClassDate.getTime()) / (1000 * 3600 * 24)
+      );
+      if (diffDays > 1 || diffDays < 0) {
+        return errorResponse(
+          res,
+          'Teachers can only update class topics for today or yesterday.',
+          statusCodes.FORBIDDEN
+        );
+      }
+    }
+
+    const cleanTopic = String(topic || '').trim().slice(0, 600);
+    const gIdStr = groupId.toString();
+    const gIdObj = mongoose.Types.ObjectId.isValid(gIdStr)
+      ? new mongoose.Types.ObjectId(gIdStr)
+      : null;
+    const gIdCandidates = gIdObj ? [gIdStr, gIdObj] : [gIdStr];
+
+    const startOfDay = new Date(`${dateOnlyStr}T00:00:00.000Z`);
+    const endOfDay = new Date(`${dateOnlyStr}T23:59:59.999Z`);
+    const teacherId =
+      userRole === ROLES.TEACHER
+        ? userId
+        : (req.body.teacherId || group.teacherId || userId);
+
+    const savedTopicDoc = await ClassSessionTopic.findOneAndUpdate(
+      {
+        groupId: gIdObj || gIdStr,
+        classDateKey: dateOnlyStr,
+      },
+      {
+        $set: {
+          groupId: gIdObj || gIdStr,
+          classDate: normalizedClassDate,
+          classDateKey: dateOnlyStr,
+          teacherId,
+          topic: cleanTopic,
+          sharedToChat: Boolean(shareToChat && cleanTopic.length > 0),
+          updatedBy: userId,
+          updatedByName: req.user?.name || 'Teacher',
+        },
+      },
+      { upsert: true, new: true }
+    );
+
+    await Attendance.updateMany(
+      {
+        groupId: { $in: gIdCandidates },
+        classDate: { $gte: startOfDay, $lte: endOfDay },
+      },
+      { $set: { topic: cleanTopic } }
+    );
+
+    let chatMessage = null;
+    if (shareToChat && cleanTopic.length > 0) {
+      const senderObjId = mongoose.Types.ObjectId.isValid(userId)
+        ? new mongoose.Types.ObjectId(userId)
+        : undefined;
+      chatMessage = await Message.create({
+        groupId: gIdObj || gIdStr,
+        senderId: senderObjId,
+        senderName: req.user?.name || group.teacherName || 'Teacher',
+        text: `📚 Class Syllabus Update (${dateOnlyStr})\nTopic Covered: ${cleanTopic}`,
+        type: 'TEXT',
+        metadata: {
+          isSyllabusUpdate: true,
+          classDate: dateOnlyStr,
+          topic: cleanTopic,
+        },
+      });
+    }
+
+    if (mongoose.Types.ObjectId.isValid(userId)) {
+      await AuditLog.create({
+        actorId: userId,
+        action: 'ATTENDANCE_SESSION_TOPIC_UPDATED',
+        entity: 'ClassSessionTopic',
+        entityId: savedTopicDoc._id,
+        oldValue: null,
+        newValue: { groupId: gIdStr, classDate: dateOnlyStr, topic: cleanTopic },
+        ipAddress: req.ip || '',
+        userAgent: req.get('user-agent') || '',
+      }).catch(() => null);
+    }
+
+    try {
+      const { broadcast } = require('../config/socket');
+      broadcast(
+        'attendance_topic_updated',
+        {
+          groupId: gIdStr,
+          classDate: dateOnlyStr,
+          topic: cleanTopic,
+        },
+        gIdStr
+      );
+      if (chatMessage) {
+        broadcast('new_message', chatMessage, gIdStr);
+      }
+    } catch (_) {}
+
+    return successResponse(
+      res,
+      {
+        sessionTopic: savedTopicDoc,
+        topic: cleanTopic,
+        classDate: dateOnlyStr,
+        sharedToChat: Boolean(chatMessage),
+      },
+      cleanTopic.length > 0
+        ? 'Class topic & syllabus update saved successfully.'
+        : 'Class topic cleared.'
+    );
+  } catch (err) {
+    next(err);
+  }
+};
+
 module.exports = {
   markAttendance,
+  updateSessionTopic,
   getGroupAttendance,
   getMyAttendance,
   getAdminOverview,

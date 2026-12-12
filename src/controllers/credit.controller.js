@@ -6,6 +6,7 @@ const RenewalTask = require('../models/RenewalTask');
 const Attendance = require('../models/Attendance');
 const Group = require('../models/Group');
 const Teacher = require('../models/Teacher');
+const payoutService = require('../services/payout.service');
 const { extractFrequencyInput, parseFrequencyRate, parseStudentFee } = require('../utils/studentBilling');
 const { successResponse, errorResponse } = require('../utils/response');
 const statusCodes = require('../constants/statusCodes');
@@ -186,7 +187,18 @@ const adjustCredits = async (req, res, next) => {
       );
     }
 
-    return successResponse(res, { record, currentBalance: newBalance, student }, 'Credits successfully adjusted.');
+    // Automatically recalculate unvalidated PENDING payouts whenever billing fee or frequency changed
+    let recalculatedPendingCount = 0;
+    if ((freqParsed.provided && freqParsed.valid) || (feeParsed.provided && feeParsed.valid)) {
+      const recalc = await payoutService.recalculatePendingForStudent(student._id);
+      recalculatedPendingCount = recalc.updatedCount || 0;
+    }
+
+    return successResponse(
+      res,
+      { record, currentBalance: newBalance, student, recalculatedPendingCount },
+      'Credits successfully adjusted.'
+    );
   } catch (err) {
     next(err);
   }

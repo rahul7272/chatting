@@ -28,6 +28,9 @@ module.exports = {
   POLL_CREATED: 'poll_created',
   POLL_VOTED: 'poll_voted',
   CLASS_STARTED: 'class_started',
+  CLASS_ENDED: 'class_ended',
+  ATTENDANCE_TOPIC_UPDATED: 'attendance_topic_updated',
+  TEACHER_RATING_UPDATED: 'teacher_rating_updated',
 
   // Batch & Group Real-Time Updates
   GROUP_UPDATED: 'group_updated',

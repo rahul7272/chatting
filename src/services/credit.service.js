@@ -1,10 +1,18 @@
 const Credit = require('../models/Credit');
+const Student = require('../models/Student');
 const User = require('../models/User');
 const RenewalTask = require('../models/RenewalTask');
 
+async function findStudentDoc(studentId) {
+  if (!studentId) return null;
+  const s = await Student.findById(studentId);
+  if (s) return s;
+  return await User.findById(studentId);
+}
+
 class CreditService {
   async deductCreditForClass(studentId, attendanceId, reason = 'CLASS_ATTENDANCE') {
-    const student = await User.findById(studentId);
+    const student = await findStudentDoc(studentId);
     if (!student) return;
 
     const newBalance = (student.enrolledCreditBalance || 0) - 1;
@@ -35,7 +43,7 @@ class CreditService {
   }
 
   async adjustStudentCredits({ studentId, delta, reason, adjustedBy, notes }) {
-    const student = await User.findById(studentId);
+    const student = await findStudentDoc(studentId);
     if (!student) throw new Error('Student not found');
 
     const newBalance = (student.enrolledCreditBalance || 0) + Number(delta);
@@ -63,7 +71,7 @@ class CreditService {
 
   async getStudentBalanceAndHistory(studentId) {
     const [user, history] = await Promise.all([
-      User.findById(studentId).select('name enrolledCreditBalance'),
+      findStudentDoc(studentId),
       Credit.find({ studentId }).sort({ createdAt: -1 }),
     ]);
 

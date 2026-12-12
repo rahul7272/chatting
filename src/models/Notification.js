@@ -21,6 +21,7 @@ const NotificationSchema = new mongoose.Schema(
         'CLASS_CALL_15M',
         'CLASS_CALL_START',
         'CLASS_ALERT_5M',
+        'CLASS_ENDED_RATING',
         'SYSTEM',
         'MESSAGE',
       ],

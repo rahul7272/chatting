@@ -55,6 +55,23 @@ const AdminSchema = new mongoose.Schema(
       type: String,
       default: '',
     },
+    chatLabels: {
+      type: [
+        {
+          _id: false,
+          id: { type: String, required: true, trim: true },
+          name: { type: String, required: true, trim: true },
+          colorValue: { type: Number, default: 0xFF2563EB },
+          iconKey: { type: String, default: 'label', trim: true },
+          iconCode: { type: Number, default: 0 },
+        },
+      ],
+      default: [],
+    },
+    chatLabelAssignments: {
+      type: mongoose.Schema.Types.Mixed,
+      default: {},
+    },
   },
   {
     timestamps: true,

@@ -16,6 +16,14 @@ router.post(
   attendanceController.markAttendance
 );
 
+// 1B. Update or save today's class syllabus / topic taught (same workflow page after marking attendance)
+router.patch(
+  '/session-topic',
+  authenticate,
+  authorize([ROLES.TEACHER, ROLES.ADMIN, ROLES.MANAGER]),
+  attendanceController.updateSessionTopic
+);
+
 // 2. Student: View own attendance records and progress metrics
 router.get('/my-attendance', authenticate, attendanceController.getMyAttendance);
 

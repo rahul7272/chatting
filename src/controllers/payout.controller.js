@@ -11,6 +11,14 @@ const { resolveStudentBillingMetrics } = require('../utils/studentBilling');
 const { successResponse, errorResponse } = require('../utils/response');
 const statusCodes = require('../constants/statusCodes');
 
+const {
+  toIdCandidates,
+  toIdMatch,
+  toUtcDateRange,
+  extractUtcDateStr,
+  normalizeTeacherCompConfig,
+} = payoutService;
+
 /**
  * Helper to hydrate teacher, student, group, and attendance documents
  */
@@ -22,12 +30,16 @@ async function hydrateLedgerEntries(records) {
   const groupIds = [...new Set(records.map(r => r.groupId?.toString()).filter(Boolean))];
   const attIds = [...new Set(records.map(r => r.attendanceId?.toString()).filter(Boolean))];
 
+  const teacherQueryIds = teacherIds.flatMap(toIdCandidates);
+  const studentQueryIds = studentIds.flatMap(toIdCandidates);
+  const groupQueryIds = groupIds.flatMap(toIdCandidates);
+
   const [teachersT, teachersU, studentsS, studentsU, groups, attendances] = await Promise.all([
-    Teacher.find({ _id: { $in: teacherIds } }).lean().catch(() => []),
-    User.find({ _id: { $in: teacherIds } }).lean().catch(() => []),
-    Student.find({ _id: { $in: studentIds } }).lean().catch(() => []),
-    User.find({ _id: { $in: studentIds } }).lean().catch(() => []),
-    Group.find({ _id: { $in: groupIds } }).lean().catch(() => []),
+    Teacher.find({ _id: { $in: teacherQueryIds } }).lean().catch(() => []),
+    User.find({ _id: { $in: teacherQueryIds } }).lean().catch(() => []),
+    Student.find({ _id: { $in: studentQueryIds } }).lean().catch(() => []),
+    User.find({ _id: { $in: studentQueryIds } }).lean().catch(() => []),
+    Group.find({ _id: { $in: groupQueryIds } }).lean().catch(() => []),
     Attendance.find({ _id: { $in: attIds } }).lean().catch(() => []),
   ]);
 
@@ -58,14 +70,18 @@ async function hydrateLedgerEntries(records) {
     const attDoc = attendanceMap.get(aId);
 
     const sMetrics = resolveStudentBillingMetrics(sDoc);
+    const tComp = normalizeTeacherCompConfig(tDoc);
+
     const sFee = r.studentFee !== undefined && r.studentFee !== null ? Number(r.studentFee) : sMetrics.studentFee;
     const tPkg = Number(r.totalPackageClasses) > 0 ? Number(r.totalPackageClasses) : sMetrics.frequencyRate;
-    const cPct = r.commissionPercent ?? (tDoc && tDoc.commissionPercentage) ?? 50;
-    const calcAmt = r.calculatedAmount ?? 0;
-    const pModel = r.payoutModel || (tDoc && tDoc.payoutType === 'CLASS_RATE' ? 'CLASS_RATE' : 'COMMISSION');
+    const cPct = r.commissionPercent !== undefined && r.commissionPercent !== null
+      ? Number(r.commissionPercent)
+      : tComp.commissionPercent;
+    const calcAmt = r.calculatedAmount !== undefined && r.calculatedAmount !== null ? Number(r.calculatedAmount) : 0;
+    const pModel = r.payoutModel || tComp.payoutModel;
     const formula = r.calculationFormula || (
       pModel === 'CLASS_RATE'
-        ? `₹${calcAmt} Fixed Rate / Session`
+        ? `₹${tComp.classRate} Fixed Rate / Class`
         : `(₹${sFee} ÷ ${tPkg}) × ${cPct}% = ₹${calcAmt}`
     );
 
@@ -89,18 +105,18 @@ async function hydrateLedgerEntries(records) {
         name: tDoc.name || 'Unnamed Teacher',
         avatarUrl: tDoc.avatarUrl || '',
         phoneNumber: tDoc.phoneNumber || '',
-        payoutType: tDoc.payoutType === 'CLASS_RATE' ? 'CLASS_RATE' : 'COMMISSION',
-        commissionPercentage: tDoc.payoutType === 'CLASS_RATE' ? 0 : (tDoc.commissionPercentage || 50),
-        hourlyOrClassRate: tDoc.payoutType === 'CLASS_RATE' ? (tDoc.hourlyOrClassRate || 500) : 0,
+        payoutType: tComp.payoutModel,
+        commissionPercentage: tComp.commissionPercent,
+        hourlyOrClassRate: tComp.payoutModel === 'CLASS_RATE' ? tComp.classRate : 0,
       } : { id: tId, name: 'Teacher', avatarUrl: '' },
       student: sDoc ? {
         id: sDoc._id,
         name: sDoc.name || 'Enrolled Student',
         avatarUrl: sDoc.avatarUrl || '',
         phoneNumber: sDoc.phoneNumber || '',
-        fee: sDoc.fee !== undefined && sDoc.fee !== null ? sDoc.fee : (r.studentFee ?? sMetrics.studentFee),
-        frequencyRate: sDoc.frequencyRate || sDoc.packageClasses || tPkg,
-        packageClasses: sDoc.packageClasses || sDoc.frequencyRate || tPkg,
+        fee: sMetrics.studentFee,
+        frequencyRate: sMetrics.frequencyRate,
+        packageClasses: sMetrics.frequencyRate,
       } : { id: sId, name: 'Student', avatarUrl: '' },
       group: gDoc ? {
         id: gDoc._id,
@@ -138,16 +154,10 @@ exports.getLedgerRecords = async (req, res) => {
     const query = {};
 
     if (teacherId && teacherId !== 'ALL') {
-      const tIdObj = mongoose.Types.ObjectId.isValid(teacherId)
-        ? [teacherId.toString(), new mongoose.Types.ObjectId(teacherId)]
-        : [teacherId.toString()];
-      query.teacherId = { $in: tIdObj };
+      query.teacherId = toIdMatch(teacherId);
     }
     if (groupId && groupId !== 'ALL') {
-      const gIdObj = mongoose.Types.ObjectId.isValid(groupId)
-        ? [groupId.toString(), new mongoose.Types.ObjectId(groupId)]
-        : [groupId.toString()];
-      query.groupId = { $in: gIdObj };
+      query.groupId = toIdMatch(groupId);
     }
     if (status && status !== 'ALL') {
       query.status = status.toUpperCase();
@@ -156,17 +166,13 @@ exports.getLedgerRecords = async (req, res) => {
       query.payoutBatchId = payoutBatchId;
     }
 
-    if (startDate || endDate) {
-      query.classDate = {};
-      if (startDate) {
-        query.classDate.$gte = new Date(startDate);
-      }
-      if (endDate) {
-        const eDate = new Date(endDate);
-        eDate.setHours(23, 59, 59, 999);
-        query.classDate.$lte = eDate;
-      }
+    const utcRange = toUtcDateRange(startDate, endDate);
+    if (utcRange) {
+      query.classDate = utcRange;
     }
+
+    // Automatically ensure PENDING entries reflect current Teacher & Student profile settings before reading
+    await payoutService.syncStalePendingEntries(query);
 
     const p = Math.max(1, parseInt(page, 10));
     const lim = Math.min(200, Math.max(1, parseInt(limit, 10)));
@@ -222,19 +228,14 @@ exports.getPayoutStats = async (req, res) => {
     const filter = {};
 
     if (teacherId && teacherId !== 'ALL') {
-      filter.teacherId = teacherId;
+      filter.teacherId = toIdMatch(teacherId);
     }
     if (groupId && groupId !== 'ALL') {
-      filter.groupId = groupId;
+      filter.groupId = toIdMatch(groupId);
     }
-    if (startDate || endDate) {
-      filter.classDate = {};
-      if (startDate) filter.classDate.$gte = new Date(startDate);
-      if (endDate) {
-        const eDate = new Date(endDate);
-        eDate.setHours(23, 59, 59, 999);
-        filter.classDate.$lte = eDate;
-      }
+    const utcRange = toUtcDateRange(startDate, endDate);
+    if (utcRange) {
+      filter.classDate = utcRange;
     }
 
     const stats = await payoutService.getPayoutStats(filter);
@@ -391,17 +392,12 @@ exports.getTeachersSummary = async (req, res) => {
   try {
     const { startDate, endDate, teacherId } = req.query;
     const filter = {};
-    if (startDate || endDate) {
-      filter.classDate = {};
-      if (startDate) filter.classDate.$gte = new Date(startDate);
-      if (endDate) {
-        const eDate = new Date(endDate);
-        eDate.setHours(23, 59, 59, 999);
-        filter.classDate.$lte = eDate;
-      }
+    const utcRange = toUtcDateRange(startDate, endDate);
+    if (utcRange) {
+      filter.classDate = utcRange;
     }
     if (teacherId && teacherId !== 'ALL') {
-      filter.teacherId = teacherId;
+      filter.teacherId = toIdMatch(teacherId);
     }
 
     const summary = await payoutService.getTeachersSummary(filter);
@@ -463,74 +459,97 @@ exports.getBatchDetails = async (req, res) => {
  */
 exports.recalculatePending = async (req, res) => {
   try {
-    const { date, teacherId } = req.body;
+    const { date, teacherId, studentId, ledgerId } = req.body || {};
+
     const filter = { status: 'PENDING' };
-
+    if (ledgerId) {
+      filter._id = mongoose.Types.ObjectId.isValid(ledgerId) ? new mongoose.Types.ObjectId(ledgerId) : ledgerId;
+    }
     if (teacherId && teacherId !== 'ALL') {
-      filter.teacherId = teacherId;
+      filter.teacherId = toIdMatch(teacherId);
+    }
+    if (studentId && studentId !== 'ALL') {
+      filter.studentId = toIdMatch(studentId);
     }
 
-    if (date) {
-      const start = new Date(date);
-      const end = new Date(date);
-      end.setHours(23, 59, 59, 999);
-      filter.classDate = { $gte: start, $lte: end };
+    const dateRangeFilter = toUtcDateRange(date, date);
+    if (dateRangeFilter && !ledgerId) {
+      filter.classDate = dateRangeFilter;
     }
 
-    const pendingRecords = await TeacherLedger.find(filter);
-    let updatedCount = 0;
+    const pendingRecords = await TeacherLedger.find(filter).lean();
 
-    for (const record of pendingRecords) {
-      if (record.attendanceId) {
-        const attDoc = await Attendance.findById(record.attendanceId).lean().catch(() => null);
-        const attStatus = attDoc?.status === 'ABSENT' ? 'ABSENT' : (record.attendanceStatus || 'PRESENT');
-        await payoutService.recordTeacherEarning({
-          teacherId: record.teacherId,
-          studentId: record.studentId,
-          groupId: record.groupId,
-          attendanceId: record.attendanceId,
-          classDate: record.classDate,
-          attendanceStatus: attStatus,
-        });
-        updatedCount++;
+    // When recalculating a single ledgerId whose teacher is CLASS_RATE, also sync any stale PENDING siblings in that class session
+    const seenAttendanceIds = new Set(pendingRecords.map((r) => r.attendanceId?.toString()).filter(Boolean));
+    const recordsToRecalc = [...pendingRecords];
+
+    if (ledgerId && pendingRecords.length > 0) {
+      for (const rec of pendingRecords) {
+        if (!rec.teacherId || !rec.groupId) continue;
+        const dStr = extractUtcDateStr(rec.classDate || rec.createdAt);
+        const tDoc = (await Teacher.findById(rec.teacherId).lean().catch(() => null))
+          || (await User.findById(rec.teacherId).lean().catch(() => null));
+        if (normalizeTeacherCompConfig(tDoc).payoutModel === 'CLASS_RATE' && dStr) {
+          const siblingRange = toUtcDateRange(dStr, dStr);
+          const siblings = await TeacherLedger.find({
+            teacherId: toIdMatch(rec.teacherId),
+            groupId: toIdMatch(rec.groupId),
+            classDate: siblingRange,
+            status: 'PENDING',
+          }).lean();
+          for (const sib of siblings) {
+            const sibAtt = sib.attendanceId?.toString();
+            if (sibAtt && !seenAttendanceIds.has(sibAtt)) {
+              seenAttendanceIds.add(sibAtt);
+              recordsToRecalc.push(sib);
+            }
+          }
+        }
       }
     }
 
+    const recalcResult = await payoutService.recalculateLedgerRecords(recordsToRecalc);
+    let updatedCount = recalcResult.updatedCount || 0;
+
     // Also scan and sync any Attendance records with status 'PRESENT' or 'ABSENT' (creditDeducted: true) missing a ledger entry
-    const attFilter = {
-      status: { $in: ['PRESENT', 'ABSENT'] },
-      creditDeducted: true,
-    };
-    if (teacherId && teacherId !== 'ALL') {
-      attFilter.teacherId = teacherId;
-    }
-    if (date) {
-      const start = new Date(date);
-      const end = new Date(date);
-      end.setHours(23, 59, 59, 999);
-      attFilter.classDate = { $gte: start, $lte: end };
-    }
-    const eligibleAttendances = await Attendance.find(attFilter).lean();
-    for (const att of eligibleAttendances) {
-      const existing = await TeacherLedger.findOne({ attendanceId: att._id.toString() });
-      if (!existing && att.teacherId) {
-        await payoutService.recordTeacherEarning({
-          teacherId: att.teacherId,
-          studentId: att.studentId,
-          groupId: att.groupId,
-          attendanceId: att._id,
-          classDate: att.classDate,
-          attendanceStatus: att.status,
-        });
-        await Attendance.updateOne({ _id: att._id }, { $set: { payoutCalculated: true } });
-        updatedCount++;
+    if (!ledgerId) {
+      const attFilter = {
+        status: { $in: ['PRESENT', 'ABSENT'] },
+        creditDeducted: true,
+      };
+      if (teacherId && teacherId !== 'ALL') {
+        attFilter.teacherId = toIdMatch(teacherId);
+      }
+      if (studentId && studentId !== 'ALL') {
+        attFilter.studentId = toIdMatch(studentId);
+      }
+      if (dateRangeFilter) {
+        attFilter.classDate = dateRangeFilter;
+      }
+      const eligibleAttendances = await Attendance.find(attFilter).lean();
+      for (const att of eligibleAttendances) {
+        const existing = await TeacherLedger.findOne({ attendanceId: att._id.toString() });
+        if (!existing && att.teacherId) {
+          await payoutService.recordTeacherEarning({
+            teacherId: att.teacherId,
+            studentId: att.studentId,
+            groupId: att.groupId,
+            attendanceId: att._id,
+            classDate: att.classDate,
+            attendanceStatus: att.status,
+          });
+          await Attendance.updateOne({ _id: att._id }, { $set: { payoutCalculated: true } });
+          updatedCount++;
+        }
       }
     }
 
     return successResponse(
       res,
       { updatedCount },
-      `Recalculated ${updatedCount} pending session(s) successfully`,
+      updatedCount > 0
+        ? `Recalculated ${updatedCount} pending session(s) successfully`
+        : 'All pending sessions are already up to date',
       statusCodes.OK
     );
   } catch (error) {

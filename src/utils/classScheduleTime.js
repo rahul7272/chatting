@@ -257,6 +257,112 @@ function computeNextClassOccurrence(group, now = new Date(), fallbackTimeZone = 
   return null;
 }
 
+/**
+ * Parse YYYY-MM-DD into numeric parts safely.
+ */
+function parseDateKey(dateKey) {
+  if (!dateKey || typeof dateKey !== 'string') return null;
+  const match = dateKey.trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return null;
+  const year = parseInt(match[1], 10);
+  const month = parseInt(match[2], 10);
+  const day = parseInt(match[3], 10);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  const d = new Date(Date.UTC(year, month - 1, day, 12, 0, 0));
+  if (
+    d.getUTCFullYear() !== year ||
+    d.getUTCMonth() !== month - 1 ||
+    d.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  return {
+    year,
+    month,
+    day,
+    dayIndex: d.getUTCDay(),
+    dateKey: `${match[1]}-${match[2]}-${match[3]}`,
+  };
+}
+
+/**
+ * Resolve schedule string fallbacks ("05:00 PM - 06:00 PM" -> start/end) and compute UTC start/end Date for dateKey.
+ */
+function resolveSessionWindowForDate(group, dateKey, fallbackTimeZone = 'Asia/Kolkata') {
+  const cal = parseDateKey(dateKey);
+  if (!cal) return null;
+
+  const schedule = group?.schedule || {};
+  const tz = resolveValidTimeZone(schedule.timezone || fallbackTimeZone);
+
+  let rawStart = schedule.startTime || '';
+  let rawEnd = schedule.endTime || '';
+  if ((!rawStart || !rawEnd) && typeof group?.scheduleTime === 'string' && group.scheduleTime.trim()) {
+    const parts = group.scheduleTime.split('-');
+    if (!rawStart && parts[0]) rawStart = parts[0].trim();
+    if (!rawEnd && parts[1]) rawEnd = parts[1].trim();
+  }
+
+  const startParts = parseTimeParts(rawStart) || { hour: 17, minute: 0, totalMinutes: 17 * 60 };
+  const endParts = parseTimeParts(rawEnd);
+  const dayIndices = getBatchDayIndices(schedule);
+  const isScheduledDay = dayIndices.length === 0 || dayIndices.includes(cal.dayIndex);
+
+  const classStartAt = zonedWallClockToUtcDate(
+    {
+      year: cal.year,
+      month: cal.month,
+      day: cal.day,
+      hour: startParts.hour,
+      minute: startParts.minute,
+    },
+    tz
+  );
+
+  const durationMinutes =
+    endParts && endParts.totalMinutes > startParts.totalMinutes
+      ? endParts.totalMinutes - startParts.totalMinutes
+      : 60;
+  const classEndAt = new Date(classStartAt.getTime() + durationMinutes * 60 * 1000);
+
+  return {
+    timezone: tz,
+    dateKey: cal.dateKey,
+    dayIndex: cal.dayIndex,
+    isScheduledDay,
+    startTime: rawStart || schedule.startTime || '05:00 PM',
+    endTime: rawEnd || schedule.endTime || '',
+    classStartAt,
+    classEndAt,
+  };
+}
+
+/**
+ * Detect if today's scheduled class ended within the recent notification dispatch window (0..10m after classEndAt).
+ */
+function computeEndedClassOccurrence(group, now = new Date(), fallbackTimeZone = 'Asia/Kolkata') {
+  const tz = resolveValidTimeZone(group?.schedule?.timezone || fallbackTimeZone);
+  const zonedNow = getZonedDateParts(now, tz);
+  const window = resolveSessionWindowForDate(group, zonedNow.dateKey, tz);
+  if (!window || !window.isScheduledDay) return null;
+
+  const elapsedSinceEndMs = now.getTime() - window.classEndAt.getTime();
+  if (elapsedSinceEndMs < 0 || elapsedSinceEndMs > 10 * 60 * 1000) {
+    return null;
+  }
+
+  return {
+    timezone: window.timezone,
+    occurrenceDateKey: window.dateKey,
+    dayIndex: window.dayIndex,
+    dayName: DAY_NAMES_SHORT[window.dayIndex],
+    startTime: window.startTime,
+    endTime: window.endTime,
+    classStartAt: window.classStartAt,
+    classEndAt: window.classEndAt,
+  };
+}
+
 module.exports = {
   DAY_NAMES_SHORT,
   parseTimeParts,
@@ -266,5 +372,8 @@ module.exports = {
   zonedWallClockToUtcDate,
   getBatchDayIndices,
   addCalendarDays,
+  parseDateKey,
+  resolveSessionWindowForDate,
+  computeEndedClassOccurrence,
   computeNextClassOccurrence,
 };

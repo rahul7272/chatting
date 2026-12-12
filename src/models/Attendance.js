@@ -55,6 +55,11 @@ const AttendanceSchema = new mongoose.Schema(
       type: String,
       default: '',
     },
+    topic: {
+      type: String,
+      default: '',
+      trim: true,
+    },
   },
   {
     timestamps: true,

@@ -1,6 +1,7 @@
 const path = require('path');
 const fs = require('fs');
 const Teacher = require('../models/Teacher');
+const payoutService = require('../services/payout.service');
 const { normalizeCanonicalPhone } = require('../utils/userLocator');
 const { successResponse, errorResponse } = require('../utils/response');
 const statusCodes = require('../constants/statusCodes');
@@ -227,8 +228,18 @@ const createTeacher = async (req, res, next) => {
 
     const isTeacherActive = status === 'Active';
     const activePayoutType = payoutType === 'CLASS_RATE' ? 'CLASS_RATE' : 'COMMISSION';
-    const finalCommission = activePayoutType === 'COMMISSION' ? (Number(commissionPercentage) || 50) : 0;
-    const finalClassRate = activePayoutType === 'CLASS_RATE' ? (Number(hourlyOrClassRate) || 500) : 0;
+    const finalCommission =
+      activePayoutType === 'COMMISSION'
+        ? payoutService.hasExplicitNumber(commissionPercentage)
+          ? Math.max(0, Number(commissionPercentage))
+          : 50
+        : 0;
+    const finalClassRate =
+      activePayoutType === 'CLASS_RATE'
+        ? payoutService.hasExplicitNumber(hourlyOrClassRate)
+          ? Math.max(0, Number(hourlyOrClassRate))
+          : 500
+        : 0;
 
     const teacher = await Teacher.create({
       name: name.trim(),
@@ -263,6 +274,7 @@ const createTeacher = async (req, res, next) => {
 const updateTeacher = async (req, res, next) => {
   try {
     const updateData = { ...req.body };
+    delete updateData.recalculatePendingPayouts;
 
     if (updateData.name) {
       updateData.name = updateData.name.trim();
@@ -283,10 +295,14 @@ const updateTeacher = async (req, res, next) => {
     if (updateData.payoutType !== undefined) {
       updateData.payoutType = updateData.payoutType === 'CLASS_RATE' ? 'CLASS_RATE' : 'COMMISSION';
       if (updateData.payoutType === 'COMMISSION') {
-        updateData.commissionPercentage = Number(updateData.commissionPercentage) || 50;
+        updateData.commissionPercentage = payoutService.hasExplicitNumber(updateData.commissionPercentage)
+          ? Math.max(0, Number(updateData.commissionPercentage))
+          : 50;
         updateData.hourlyOrClassRate = 0;
       } else {
-        updateData.hourlyOrClassRate = Number(updateData.hourlyOrClassRate) || 500;
+        updateData.hourlyOrClassRate = payoutService.hasExplicitNumber(updateData.hourlyOrClassRate)
+          ? Math.max(0, Number(updateData.hourlyOrClassRate))
+          : 500;
         updateData.commissionPercentage = 0;
       }
     } else {
@@ -296,12 +312,16 @@ const updateTeacher = async (req, res, next) => {
         const effectiveType = existingTeacher?.payoutType || 'COMMISSION';
         if (effectiveType === 'COMMISSION') {
           if (updateData.commissionPercentage !== undefined) {
-            updateData.commissionPercentage = Number(updateData.commissionPercentage) || 50;
+            updateData.commissionPercentage = payoutService.hasExplicitNumber(updateData.commissionPercentage)
+              ? Math.max(0, Number(updateData.commissionPercentage))
+              : 50;
           }
           updateData.hourlyOrClassRate = 0;
         } else {
           if (updateData.hourlyOrClassRate !== undefined) {
-            updateData.hourlyOrClassRate = Number(updateData.hourlyOrClassRate) || 500;
+            updateData.hourlyOrClassRate = payoutService.hasExplicitNumber(updateData.hourlyOrClassRate)
+              ? Math.max(0, Number(updateData.hourlyOrClassRate))
+              : 500;
           }
           updateData.commissionPercentage = 0;
         }
@@ -368,7 +388,21 @@ const updateTeacher = async (req, res, next) => {
       return errorResponse(res, 'Teacher not found.', statusCodes.NOT_FOUND);
     }
 
-    return successResponse(res, { teacher: updated }, 'Teacher updated successfully.');
+    const hasCompChange = ['payoutType', 'commissionPercentage', 'hourlyOrClassRate'].some(
+      (field) => req.body[field] !== undefined
+    );
+    const recalc = hasCompChange
+      ? await payoutService.recalculatePendingForTeacher(req.params.id)
+      : { updatedCount: 0 };
+    const recalculatedPendingCount = recalc.updatedCount || 0;
+
+    return successResponse(
+      res,
+      { teacher: updated, recalculatedPendingCount },
+      recalculatedPendingCount > 0
+        ? `Teacher updated & ${recalculatedPendingCount} pending payout entry(s) recalculated.`
+        : 'Teacher updated successfully.'
+    );
   } catch (err) {
     next(err);
   }

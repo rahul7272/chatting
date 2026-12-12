@@ -1,4 +1,6 @@
 const admin = require('firebase-admin');
+const crypto = require('crypto');
+const jwt = require('jsonwebtoken');
 const path = require('path');
 const fs = require('fs');
 const mongoose = require('mongoose');
@@ -9,7 +11,28 @@ let clientAuthApp = null;
 let hasServiceAccount = false;
 let activeServiceAccountProjectId = null;
 let activeClientProjectId = null;
+let activeWebClientId = '';
+let activeRegisteredSha1s = [];
 let configSource = 'unconfigured'; // 'mongodb' | 'env' | 'file' | 'unconfigured'
+
+const GOOGLE_JWKS_URL = 'https://www.googleapis.com/oauth2/v3/certs';
+let googleJwksCache = { keys: [], expiresAt: 0 };
+
+const _normalizeSha1HexList = (list) => {
+  if (!Array.isArray(list)) return [];
+  const seen = new Set();
+  const normalized = [];
+  for (const item of list) {
+    const clean = String(item || '')
+      .replace(/[^0-9a-fA-F]/g, '')
+      .toLowerCase();
+    if (clean.length === 40 && !seen.has(clean)) {
+      seen.add(clean);
+      normalized.push(clean);
+    }
+  }
+  return normalized;
+};
 
 const _normalizePrivateKey = (rawKey) => {
   if (!rawKey) return '';
@@ -204,6 +227,16 @@ const _extractClientFromGoogleServices = (gsObj, preferredPackage = 'com.example
 
   const projectId = (pi.project_id || '').trim();
   const webClientId = _extractWebClientId(primary, clients);
+  const primaryPackageName = (primary?.client_info?.android_client_info?.package_name || '').trim();
+  const registeredSha1s = _normalizeSha1HexList(
+    (Array.isArray(primary?.oauth_client) ? primary.oauth_client : [])
+      .filter((o) => {
+        if (Number(o?.client_type) !== 1) return false;
+        const oauthPkg = (o?.android_info?.package_name || '').trim();
+        return !primaryPackageName || !oauthPkg || oauthPkg === primaryPackageName;
+      })
+      .map((o) => o?.android_info?.certificate_hash)
+  );
   return {
     ...(projectId ? { projectId, authDomain: `${projectId}.firebaseapp.com` } : {}),
     ...(pi.project_number ? { messagingSenderId: String(pi.project_number).trim() } : {}),
@@ -214,7 +247,8 @@ const _extractClientFromGoogleServices = (gsObj, preferredPackage = 'com.example
           android: {
             apiKey: (primary?.api_key?.[0]?.current_key || '').trim(),
             appId: (primary?.client_info?.mobilesdk_app_id || '').trim(),
-            packageName: (primary?.client_info?.android_client_info?.package_name || '').trim(),
+            packageName: primaryPackageName,
+            registeredSha1s,
           },
         }
       : {}),
@@ -231,7 +265,7 @@ const _readLegacyClientConfigForMigration = () => {
     storageBucket: '',
     authDomain: '',
     webClientId: '',
-    android: { apiKey: '', appId: '', packageName: '' },
+    android: { apiKey: '', appId: '', packageName: '', registeredSha1s: [] },
     ios: { apiKey: '', appId: '', bundleId: '' },
     web: { apiKey: '', appId: '', authDomain: '', measurementId: '' },
   };
@@ -388,6 +422,8 @@ const reloadFirebaseFromConfig = async (dbDoc) => {
 
   const clientProj = (dbDoc?.clientConfig?.projectId || '').trim();
   const clientBucket = (dbDoc?.clientConfig?.storageBucket || '').trim();
+  activeWebClientId = (dbDoc?.clientConfig?.webClientId || '').trim();
+  activeRegisteredSha1s = _normalizeSha1HexList(dbDoc?.clientConfig?.android?.registeredSha1s);
   const normalizedSa = _normalizeServiceAccount(dbDoc?.serviceAccount, clientProj);
 
   if (normalizedSa || clientProj) {
@@ -463,12 +499,25 @@ const loadFirebaseConfigFromDb = async ({ seedIfEmpty = true } = {}) => {
     }
   }
 
-  if (doc && !doc?.clientConfig?.webClientId && doc?.clientConfig?.projectId) {
+  if (doc && doc?.clientConfig?.projectId) {
     const legacyCfg = _readLegacyClientConfigForMigration();
-    if (legacyCfg.webClientId && legacyCfg.projectId === doc.clientConfig.projectId) {
+    const updates = {};
+    if (!doc.clientConfig.webClientId && legacyCfg.webClientId && legacyCfg.projectId === doc.clientConfig.projectId) {
+      updates['clientConfig.webClientId'] = legacyCfg.webClientId;
+    }
+    const existingSha1s = _normalizeSha1HexList(doc.clientConfig?.android?.registeredSha1s);
+    if (
+      existingSha1s.length === 0 &&
+      legacyCfg.android?.registeredSha1s?.length > 0 &&
+      legacyCfg.projectId === doc.clientConfig.projectId &&
+      (!doc.clientConfig?.android?.packageName || doc.clientConfig.android.packageName === legacyCfg.android.packageName)
+    ) {
+      updates['clientConfig.android.registeredSha1s'] = legacyCfg.android.registeredSha1s;
+    }
+    if (Object.keys(updates).length > 0) {
       doc = await FirebaseConfig.findOneAndUpdate(
         { key: 'global' },
-        { $set: { 'clientConfig.webClientId': legacyCfg.webClientId } },
+        { $set: updates },
         { new: true }
       ).lean();
     }
@@ -503,6 +552,12 @@ const initFirebase = () => {
   }
 
   try {
+    const legacyCfg = _readLegacyClientConfigForMigration();
+    activeWebClientId = activeWebClientId || legacyCfg.webClientId || '';
+    if (activeRegisteredSha1s.length === 0 && legacyCfg.android?.registeredSha1s?.length > 0) {
+      activeRegisteredSha1s = legacyCfg.android.registeredSha1s;
+    }
+
     const envCreds = _loadServiceAccountFromEnv();
     const resolvedFile = envCreds ? null : _findServiceAccountFile(projectId);
     const fileCreds = resolvedFile
@@ -528,6 +583,86 @@ const initFirebase = () => {
   return firebaseApp;
 };
 
+const _fetchGoogleJwks = async ({ forceRefresh = false } = {}) => {
+  const now = Date.now();
+  if (!forceRefresh && googleJwksCache.keys.length > 0 && now < googleJwksCache.expiresAt) {
+    return googleJwksCache.keys;
+  }
+
+  const res = await fetch(GOOGLE_JWKS_URL);
+  if (!res.ok) {
+    throw new Error(`Failed to fetch Google OAuth certificates (HTTP ${res.status}).`);
+  }
+
+  const body = await res.json();
+  const keys = Array.isArray(body?.keys) ? body.keys : [];
+  if (keys.length === 0) {
+    throw new Error('Google OAuth JWKS endpoint returned no signing keys.');
+  }
+
+  const cacheControl = res.headers?.get?.('cache-control') || '';
+  const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
+  const ttlMs = maxAgeMatch ? Math.max(60, Number(maxAgeMatch[1])) * 1000 : 5 * 60 * 1000;
+  googleJwksCache = { keys, expiresAt: now + ttlMs };
+  return keys;
+};
+
+const _getAllowedGoogleAudiences = () => {
+  const legacyWebId = _readLegacyClientConfigForMigration().webClientId || '';
+  const envWebIds = (process.env.GOOGLE_WEB_CLIENT_ID || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return Array.from(new Set([activeWebClientId, legacyWebId, ...envWebIds].filter(Boolean)));
+};
+
+/**
+ * Verifies a Google OAuth 2.0 ID token using Google's official JWKS certs
+ * and strict issuer/audience/email checks.
+ */
+const _verifyGoogleOAuthIdToken = async (idToken, options = {}) => {
+  const cleanToken = String(idToken || '').trim();
+  const decodedHeader = jwt.decode(cleanToken, { complete: true });
+  const kid = decodedHeader?.header?.kid;
+  if (!kid || decodedHeader?.header?.alg !== 'RS256') {
+    throw new Error('Unsupported or malformed Google OAuth ID token header.');
+  }
+
+  const allowedAudiences =
+    Array.isArray(options.allowedAudiences) && options.allowedAudiences.length > 0
+      ? options.allowedAudiences
+      : _getAllowedGoogleAudiences();
+  if (allowedAudiences.length === 0) {
+    throw new Error('Google OAuth webClientId is not configured on the server.');
+  }
+
+  let keys = Array.isArray(options.jwks) ? options.jwks : await _fetchGoogleJwks();
+  let matchingKey = keys.find((k) => k && k.kid === kid && k.kty === 'RSA');
+  if (!matchingKey && !Array.isArray(options.jwks)) {
+    keys = await _fetchGoogleJwks({ forceRefresh: true });
+    matchingKey = keys.find((k) => k && k.kid === kid && k.kty === 'RSA');
+  }
+  if (!matchingKey) {
+    throw new Error('No matching Google signing key found for OAuth token.');
+  }
+
+  const publicKey = crypto.createPublicKey({ key: matchingKey, format: 'jwk' });
+  const verified = jwt.verify(cleanToken, publicKey, {
+    algorithms: ['RS256'],
+    issuer: ['https://accounts.google.com', 'accounts.google.com'],
+    audience: allowedAudiences,
+  });
+
+  if (verified.email_verified !== true) {
+    throw new Error('Google OAuth email address is not verified.');
+  }
+  if (!verified.email) {
+    throw new Error('Verified email claim missing from Google OAuth token.');
+  }
+
+  return verified;
+};
+
 const verifyFirebaseIdToken = async (idToken) => {
   if (!idToken || typeof idToken !== 'string') {
     throw new Error('Firebase ID token is required.');
@@ -545,6 +680,27 @@ const verifyFirebaseIdToken = async (idToken) => {
   return await admin.auth().verifyIdToken(cleanToken);
 };
 
+/**
+ * Verifies either a Firebase Auth ID token (default) or a direct Google OAuth ID token
+ * (`iss = accounts.google.com`) issued for the configured Web Client ID.
+ */
+const verifyGoogleOrFirebaseToken = async (idToken, options = {}) => {
+  if (!idToken || typeof idToken !== 'string' || !idToken.trim()) {
+    throw new Error('Authentication ID token is required.');
+  }
+  const cleanToken = idToken.trim();
+  const unverified = jwt.decode(cleanToken, { complete: true });
+  const issuer = unverified?.payload?.iss;
+
+  if (issuer === 'https://accounts.google.com' || issuer === 'accounts.google.com') {
+    const verified = await _verifyGoogleOAuthIdToken(cleanToken, options);
+    return { ...verified, tokenSource: 'google_oauth' };
+  }
+
+  const decoded = await verifyFirebaseIdToken(cleanToken);
+  return { ...decoded, tokenSource: 'firebase' };
+};
+
 const isFirebaseServiceAccountConfigured = () => {
   initFirebase();
   return hasServiceAccount;
@@ -552,8 +708,12 @@ const isFirebaseServiceAccountConfigured = () => {
 
 const getFirebaseStatus = () => {
   initFirebase();
-  const fallbackProj = _resolveClientProjectConfig().projectId;
-  const clientProjectId = activeClientProjectId || fallbackProj || null;
+  const legacyCfg = _readLegacyClientConfigForMigration();
+  const clientProjectId = activeClientProjectId || legacyCfg.projectId || null;
+  const effectiveWebClientId = activeWebClientId || legacyCfg.webClientId || '';
+  const effectiveSha1s =
+    activeRegisteredSha1s.length > 0 ? activeRegisteredSha1s : legacyCfg.android?.registeredSha1s || [];
+  const androidGoogleSignInReady = Boolean(effectiveWebClientId && effectiveSha1s.length > 0);
   return {
     fcmConfigured: Boolean(hasServiceAccount),
     serviceAccountProjectId: activeServiceAccountProjectId,
@@ -565,6 +725,12 @@ const getFirebaseStatus = () => {
         clientProjectId &&
         activeServiceAccountProjectId !== clientProjectId
     ),
+    androidGoogleSignInReady,
+    registeredSha1Count: effectiveSha1s.length,
+    missingAndroidSha1Warning:
+      effectiveSha1s.length === 0
+        ? 'No Android SHA-1 certificate fingerprint is registered for this package in google-services.json. Add your APK SHA-1 in Firebase Console and re-import google-services.json.'
+        : null,
   };
 };
 
@@ -573,12 +739,15 @@ module.exports = {
   loadFirebaseConfigFromDb,
   reloadFirebaseFromConfig,
   verifyFirebaseIdToken,
+  verifyGoogleOrFirebaseToken,
   isFirebaseServiceAccountConfigured,
   getFirebaseStatus,
+  _normalizeSha1HexList,
   _normalizeServiceAccount,
   _extractClientFromGoogleServices,
   _resolveClientProjectConfig,
   _loadServiceAccountFromEnv,
   _findServiceAccountFile,
+  _verifyGoogleOAuthIdToken,
   admin,
 };

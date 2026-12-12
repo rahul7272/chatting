@@ -14,7 +14,7 @@ const AlertDispatchLogSchema = new mongoose.Schema(
     },
     alertWindow: {
       type: String,
-      enum: ['T-15M', 'T-5M', 'T-0M'],
+      enum: ['T-15M', 'T-5M', 'T-0M', 'CLASS_END'],
       required: true,
     },
     scheduledStartTime: {

@@ -280,9 +280,6 @@ const updateUser = async (req, res, next) => {
 
     const { Model } = accountInfo;
     const updateData = { ...req.body };
-    const shouldRecalcPending =
-      updateData.recalculatePendingPayouts === true ||
-      updateData.recalculatePendingPayouts === 'true';
     delete updateData.recalculatePendingPayouts;
 
     if (typeof updateData.instruments === 'string') {
@@ -400,7 +397,7 @@ const updateUser = async (req, res, next) => {
     });
 
     let recalculatedPendingCount = 0;
-    if (shouldRecalcPending && accountInfo.type === 'STUDENT' && updated) {
+    if (accountInfo.type === 'STUDENT' && updated) {
       const recalc = await payoutService.recalculatePendingForStudent(req.params.id);
       recalculatedPendingCount = recalc.updatedCount || 0;
     }
@@ -413,6 +410,18 @@ const updateUser = async (req, res, next) => {
         : 'Details updated successfully.'
     );
   } catch (err) {
+    if (err && (err.code === 11000 || err.code === 11001)) {
+      const key = Object.keys(err.keyPattern || {})[0] || 'contact';
+      return errorResponse(
+        res,
+        key === 'email'
+          ? 'Email ID is already registered to another account.'
+          : key === 'phoneNumber'
+          ? 'Mobile number is already registered to another account.'
+          : 'A record with these unique details already exists.',
+        statusCodes.CONFLICT
+      );
+    }
     next(err);
   }
 };
@@ -527,7 +536,36 @@ const updateProfile = async (req, res, next) => {
       account.avatar = resolvedAvatar;
     }
     // Issue 43: Students cannot update registered Mobile Number or Email ID directly (Admin/Backend only)
-    if (!isStudent) {
+    if (isStudent) {
+      if (phoneNumber !== undefined) {
+        const submittedPhone = String(phoneNumber || '').trim();
+        const existingPhone = String(account.phoneNumber || '').trim();
+        const submittedCanonical = normalizeCanonicalPhone(submittedPhone);
+        const existingCanonical = account.normalizedPhone || normalizeCanonicalPhone(existingPhone);
+        const phoneChanged =
+          submittedCanonical !== existingCanonical ||
+          (!submittedCanonical && submittedPhone !== existingPhone);
+        if (phoneChanged) {
+          return errorResponse(
+            res,
+            'Registered mobile number cannot be edited by students. Please contact Academy Admin.',
+            statusCodes.FORBIDDEN
+          );
+        }
+      }
+
+      if (email !== undefined) {
+        const submittedEmail = String(email || '').toLowerCase().trim();
+        const existingEmail = String(account.email || '').toLowerCase().trim();
+        if (submittedEmail !== existingEmail) {
+          return errorResponse(
+            res,
+            'Registered email ID cannot be edited by students. Please contact Academy Admin.',
+            statusCodes.FORBIDDEN
+          );
+        }
+      }
+    } else {
       if (phoneNumber !== undefined) {
         account.phoneNumber = phoneNumber ? phoneNumber.trim() : undefined;
         account.normalizedPhone = phoneNumber ? normalizeCanonicalPhone(phoneNumber) : undefined;
@@ -590,6 +628,130 @@ const updateProfile = async (req, res, next) => {
 
     return successResponse(res, { user: account }, 'Profile updated successfully.');
   } catch (err) {
+    if (err && (err.code === 11000 || err.code === 11001)) {
+      return errorResponse(
+        res,
+        'This mobile number or email ID is already in use by another account.',
+        statusCodes.CONFLICT
+      );
+    }
+    next(err);
+  }
+};
+
+// Issue 44: Retrieve persisted per-user Chat Tab Labels / Lists and group assignments
+const getMyChatLabels = async (req, res, next) => {
+  try {
+    const userId = req.user?.userId;
+    if (!userId) {
+      return errorResponse(res, 'Authentication required.', statusCodes.UNAUTHORIZED);
+    }
+
+    const accountInfo = await findAccountById(userId, { includeDevAdmin: !env.isProduction });
+    if (!accountInfo || !accountInfo.account) {
+      return errorResponse(res, 'Authenticated account not found.', statusCodes.NOT_FOUND);
+    }
+
+    const activeCheck = isAccountActive(accountInfo.account);
+    if (!activeCheck.active) {
+      return errorResponse(res, activeCheck.reason, statusCodes.FORBIDDEN);
+    }
+
+    const labels = Array.isArray(accountInfo.account.chatLabels)
+      ? accountInfo.account.chatLabels
+      : [];
+    const assignments =
+      accountInfo.account.chatLabelAssignments &&
+      typeof accountInfo.account.chatLabelAssignments === 'object'
+        ? accountInfo.account.chatLabelAssignments
+        : {};
+
+    return successResponse(res, { labels, assignments });
+  } catch (err) {
+    next(err);
+  }
+};
+
+// Issue 44: Persist per-user Chat Tab Labels / Lists and group assignments
+const updateMyChatLabels = async (req, res, next) => {
+  try {
+    const userId = req.user?.userId;
+    if (!userId) {
+      return errorResponse(res, 'Authentication required.', statusCodes.UNAUTHORIZED);
+    }
+
+    const accountInfo = await findAccountById(userId, { includeDevAdmin: !env.isProduction });
+    if (!accountInfo || !accountInfo.account) {
+      return errorResponse(res, 'Authenticated account not found.', statusCodes.NOT_FOUND);
+    }
+
+    const activeCheck = isAccountActive(accountInfo.account);
+    if (!activeCheck.active) {
+      return errorResponse(res, activeCheck.reason, statusCodes.FORBIDDEN);
+    }
+
+    const rawLabels = Array.isArray(req.body?.labels) ? req.body.labels : [];
+    const rawAssignments =
+      req.body?.assignments &&
+      typeof req.body.assignments === 'object' &&
+      !Array.isArray(req.body.assignments)
+        ? req.body.assignments
+        : {};
+
+    const cleanLabels = [];
+    const validLabelIds = new Set();
+    for (const item of rawLabels) {
+      if (!item || typeof item !== 'object') continue;
+      const id = String(item.id || '').trim();
+      const name = String(item.name || '').trim();
+      if (!id || !name || validLabelIds.has(id)) continue;
+      validLabelIds.add(id);
+      cleanLabels.push({
+        id: id.slice(0, 80),
+        name: name.slice(0, 60),
+        colorValue: Number.isFinite(Number(item.colorValue))
+          ? Number(item.colorValue)
+          : 0xFF2563EB,
+        iconKey: String(item.iconKey || 'label').trim().slice(0, 32) || 'label',
+        iconCode: Number.isFinite(Number(item.iconCode)) ? Number(item.iconCode) : 0,
+      });
+    }
+
+    const cleanAssignments = {};
+    for (const [groupId, labelList] of Object.entries(rawAssignments)) {
+      const gid = String(groupId || '').trim();
+      if (!gid || !Array.isArray(labelList)) continue;
+      const filtered = [...new Set(labelList.map((l) => String(l || '').trim()))].filter(
+        (lid) => lid && validLabelIds.has(lid)
+      );
+      if (filtered.length > 0) {
+        cleanAssignments[gid] = filtered;
+      }
+    }
+
+    const { account } = accountInfo;
+    if (typeof account.save !== 'function') {
+      return successResponse(
+        res,
+        { labels: cleanLabels, assignments: cleanAssignments },
+        'Chat labels updated.'
+      );
+    }
+
+    account.chatLabels = cleanLabels;
+    account.chatLabelAssignments = cleanAssignments;
+    if (typeof account.markModified === 'function') {
+      account.markModified('chatLabels');
+      account.markModified('chatLabelAssignments');
+    }
+    await account.save();
+
+    return successResponse(
+      res,
+      { labels: cleanLabels, assignments: cleanAssignments },
+      'Chat labels saved successfully.'
+    );
+  } catch (err) {
     next(err);
   }
 };
@@ -602,5 +764,7 @@ module.exports = {
   deleteUser,
   getMyProfile,
   updateProfile,
+  getMyChatLabels,
+  updateMyChatLabels,
 };
 

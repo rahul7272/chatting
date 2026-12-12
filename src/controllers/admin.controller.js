@@ -80,7 +80,7 @@ const getDashboardStats = async (req, res, next) => {
       .sort((a, b) => Number(a.enrolledCreditBalance || 0) - Number(b.enrolledCreditBalance || 0));
 
     const totalTuitionContracted = allStudents.reduce((sum, s) => {
-      return sum + (Number(s.fee) || 800);
+      return sum + resolveStudentBillingMetrics(s).studentFee;
     }, 0);
 
     // ── 3. Process Faculty Analytics ──

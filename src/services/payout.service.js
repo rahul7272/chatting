@@ -4,7 +4,61 @@ const Student = require('../models/Student');
 const Teacher = require('../models/Teacher');
 const User = require('../models/User');
 const Group = require('../models/Group');
+const Attendance = require('../models/Attendance');
 const { resolveStudentBillingMetrics } = require('../utils/studentBilling');
+
+const toIdCandidates = (rawId) => {
+  if (!rawId) return [];
+  const idStr = rawId.toString();
+  return mongoose.Types.ObjectId.isValid(idStr)
+    ? [idStr, new mongoose.Types.ObjectId(idStr)]
+    : [idStr];
+};
+
+const toIdMatch = (rawId) => {
+  const candidates = toIdCandidates(rawId);
+  if (candidates.length === 0) return rawId;
+  return candidates.length === 1 ? candidates[0] : { $in: candidates };
+};
+
+const extractUtcDateStr = (val) => {
+  if (!val) return null;
+  if (typeof val === 'string' && /^\d{4}-\d{2}-\d{2}/.test(val.trim())) {
+    return val.trim().slice(0, 10);
+  }
+  const parsed = new Date(val);
+  return isNaN(parsed.getTime()) ? null : parsed.toISOString().split('T')[0];
+};
+
+const toUtcDateRange = (startDate, endDate) => {
+  const range = {};
+  const sStr = extractUtcDateStr(startDate);
+  const eStr = extractUtcDateStr(endDate);
+  if (sStr) range.$gte = new Date(`${sStr}T00:00:00.000Z`);
+  if (eStr) range.$lte = new Date(`${eStr}T23:59:59.999Z`);
+  return Object.keys(range).length > 0 ? range : null;
+};
+
+const hasExplicitNumber = (val) =>
+  val !== undefined && val !== null && String(val).trim() !== '' && Number.isFinite(Number(val));
+
+const normalizeTeacherCompConfig = (teacher) => {
+  const isClassRate = Boolean(
+    teacher &&
+      (teacher.payoutType === 'CLASS_RATE' ||
+        (!teacher.payoutType && Number(teacher.hourlyOrClassRate) > 0 && !Number(teacher.commissionPercentage)))
+  );
+  const payoutModel = isClassRate ? 'CLASS_RATE' : 'COMMISSION';
+  const commissionPercent = isClassRate
+    ? 0
+    : hasExplicitNumber(teacher?.commissionPercentage)
+      ? Math.max(0, Number(teacher.commissionPercentage))
+      : 50;
+  const classRate = hasExplicitNumber(teacher?.hourlyOrClassRate)
+    ? Math.max(0, Number(teacher.hourlyOrClassRate))
+    : 500;
+  return { payoutModel, commissionPercent, classRate };
+};
 
 // Helper to reliably find student across Student and User collections
 const findStudentDoc = async (id) => {
@@ -27,7 +81,7 @@ class PayoutService {
    * 1. Calculate and record teacher compensation for an attended class
    * Formula: Payout = (Student Enrolled Fee ÷ Total Enrolled Classes) × Teacher Commission %
    * Example: ₹800 ÷ 8 = ₹100 per class. At 50% commission = ₹50 per attended class.
-   * If teacher has Fixed Class Rate: Payout = Fixed Rate
+   * If teacher has Fixed Class Rate: Payout = Flat Rate per class session (split evenly across active students in that batch session)
    */
   async recordTeacherEarning({ teacherId, studentId, groupId, attendanceId, classDate, attendanceStatus = 'PRESENT' }) {
     if (!attendanceId) throw new Error('attendanceId is required to record teacher payout');
@@ -44,32 +98,31 @@ class PayoutService {
       effectiveClassFee,
     } = resolveStudentBillingMetrics(student);
 
-    // 2. Determine Payout Model
-    const isFixedClassRate = teacher && teacher.payoutType === 'CLASS_RATE';
-    const payoutModel = isFixedClassRate ? 'CLASS_RATE' : 'COMMISSION';
-    const commissionPercent = teacher ? Number(teacher.commissionPercentage ?? 50) : 50;
+    // 2. Determine Payout Model (preserving explicit 0 values)
+    const { payoutModel, commissionPercent, classRate } = normalizeTeacherCompConfig(teacher);
+    const isFixedClassRate = payoutModel === 'CLASS_RATE';
 
     // 3. Compute Net Payout Amount & Human-readable Audit Formula
     let calculatedAmount = 0;
     let calculationFormula = '';
-    const statusTag = attendanceStatus === 'ABSENT' ? ' [Absent - Billable]' : ' [Present]';
 
     if (isFixedClassRate) {
-      calculatedAmount = teacher?.hourlyOrClassRate ? Number(teacher.hourlyOrClassRate) : 500;
-      calculationFormula = `₹${calculatedAmount} Fixed Rate / Session${statusTag}`;
+      calculatedAmount = Math.round(classRate);
+      calculationFormula = `₹${calculatedAmount} Fixed Rate / Class`;
     } else {
       calculatedAmount = Math.round((effectiveClassFee * commissionPercent) / 100);
-      calculationFormula = `(₹${studentFee} ÷ ${totalClasses}) × ${commissionPercent}% = ₹${calculatedAmount}${statusTag}`;
+      calculationFormula = `(₹${studentFee} ÷ ${totalClasses}) × ${commissionPercent}% = ₹${calculatedAmount}`;
     }
 
-    // 4. Normalize IDs for robust querying & upserting
+    // 4. Normalize IDs & Date for robust querying & upserting
     const gId = groupId?.toString();
     const sId = studentId?.toString();
     const tId = teacherId?.toString();
     const aId = attendanceId?.toString();
+    const resolvedClassDate = classDate ? new Date(classDate) : new Date();
 
     // 5. Upsert ledger record
-    const ledgerEntry = await TeacherLedger.findOneAndUpdate(
+    let ledgerEntry = await TeacherLedger.findOneAndUpdate(
       { attendanceId: aId },
       {
         $set: {
@@ -85,14 +138,101 @@ class PayoutService {
           calculatedAmount,
           calculationFormula,
           attendanceStatus,
-          classDate: classDate ? new Date(classDate) : new Date(),
+          classDate: resolvedClassDate,
           status: 'PENDING',
         },
       },
       { upsert: true, new: true, setDefaultsOnInsert: true }
     );
 
+    // 6. For Fixed Class Rate, distribute flat class rate evenly across active students in the same class session
+    if (isFixedClassRate && tId && gId) {
+      const rebalancedTarget = await this.rebalanceClassRateSession({
+        teacherId: tId,
+        groupId: gId,
+        classDate: resolvedClassDate,
+        classRate,
+        targetAttendanceId: aId,
+      });
+      if (rebalancedTarget) {
+        ledgerEntry = rebalancedTarget;
+      }
+    }
+
     return ledgerEntry;
+  }
+
+  /**
+   * 1B. Rebalance flat Fixed Class Rate across all active (non-reversed) CLASS_RATE ledger entries
+   * in the same (teacherId, groupId, UTC classDate) class session so the batch total equals classRate.
+   */
+  async rebalanceClassRateSession({ teacherId, groupId, classDate, classRate, targetAttendanceId = null }) {
+    if (!teacherId || !groupId || !classDate) return null;
+    const dateOnlyStr = extractUtcDateStr(classDate);
+    if (!dateOnlyStr) return null;
+
+    const dateRange = toUtcDateRange(dateOnlyStr, dateOnlyStr);
+    const activeEntries = await TeacherLedger.find({
+      teacherId: toIdMatch(teacherId),
+      groupId: toIdMatch(groupId),
+      classDate: dateRange,
+      payoutModel: 'CLASS_RATE',
+      status: { $in: ['PENDING', 'VALIDATED', 'PROCESSED'] },
+    })
+      .sort({ createdAt: 1, _id: 1 })
+      .lean();
+
+    if (!Array.isArray(activeEntries) || activeEntries.length === 0) {
+      return null;
+    }
+
+    const totalClassRate = Math.round(Number(classRate ?? 500));
+    const lockedEntries = activeEntries.filter((e) => e.status === 'VALIDATED' || e.status === 'PROCESSED');
+    const pendingEntries = activeEntries.filter((e) => e.status === 'PENDING');
+
+    if (pendingEntries.length === 0) {
+      return targetAttendanceId
+        ? activeEntries.find((e) => e.attendanceId?.toString() === targetAttendanceId.toString()) || null
+        : null;
+    }
+
+    const lockedTotal = lockedEntries.reduce((sum, e) => sum + (Number(e.calculatedAmount) || 0), 0);
+    const remainingTotal = Math.max(0, totalClassRate - Math.round(lockedTotal));
+    const pendingCount = pendingEntries.length;
+    const totalActiveCount = activeEntries.length;
+
+    const baseShare = Math.floor(remainingTotal / pendingCount);
+    const remainder = remainingTotal % pendingCount;
+
+    let updatedTargetDoc = null;
+    for (let i = 0; i < pendingEntries.length; i++) {
+      const row = pendingEntries[i];
+      const share = baseShare + (i < remainder ? 1 : 0);
+      const formula =
+        totalActiveCount <= 1
+          ? `₹${totalClassRate} Fixed Rate / Class`
+          : `₹${totalClassRate} Fixed Rate / Class (${totalActiveCount} students)`;
+
+      await TeacherLedger.updateOne(
+        { _id: row._id },
+        {
+          $set: {
+            calculatedAmount: share,
+            calculationFormula: formula,
+          },
+        }
+      );
+
+      if (targetAttendanceId && row.attendanceId?.toString() === targetAttendanceId.toString()) {
+        updatedTargetDoc = {
+          ...row,
+          calculatedAmount: share,
+          calculationFormula: formula,
+        };
+      }
+    }
+
+    return updatedTargetDoc;
   }
 
   /**
@@ -102,7 +242,7 @@ class PayoutService {
     if (!attendanceId) return null;
     const aId = attendanceId.toString();
 
-    return await TeacherLedger.findOneAndUpdate(
+    const reversed = await TeacherLedger.findOneAndUpdate(
       { attendanceId: aId },
       {
         $set: {
@@ -113,34 +253,44 @@ class PayoutService {
       },
       { new: true }
     );
+
+    if (reversed && reversed.payoutModel === 'CLASS_RATE' && reversed.teacherId && reversed.groupId && reversed.classDate) {
+      const teacher = await findTeacherDoc(reversed.teacherId);
+      const { payoutModel, classRate } = normalizeTeacherCompConfig(teacher);
+      if (payoutModel === 'CLASS_RATE') {
+        await this.rebalanceClassRateSession({
+          teacherId: reversed.teacherId.toString(),
+          groupId: reversed.groupId.toString(),
+          classDate: reversed.classDate,
+          classRate,
+        });
+      }
+    }
+
+    return reversed;
   }
 
   /**
-   * 2B. Recalculate ONLY unvalidated PENDING payouts for a single student
-   * (Used when an admin explicitly opts in after updating a student's fee/frequencyRate.)
+   * 2B. Shared helper to recalculate a list of unvalidated PENDING ledger rows against live Student & Teacher profiles
    */
-  async recalculatePendingForStudent(studentId) {
-    if (!studentId) return { updatedCount: 0 };
-    const sIdStr = studentId.toString();
-    const sIdFilter = mongoose.Types.ObjectId.isValid(sIdStr)
-      ? [sIdStr, new mongoose.Types.ObjectId(sIdStr)]
-      : [sIdStr];
-
-    const pendingRecords = await TeacherLedger.find({
-      studentId: { $in: sIdFilter },
-      status: 'PENDING',
-    }).lean();
-
+  async recalculateLedgerRecords(pendingRecords = []) {
     let updatedCount = 0;
     for (const record of pendingRecords) {
-      if (!record.attendanceId) continue;
+      if (!record?.attendanceId) continue;
+      const attDoc = await Attendance.findById(record.attendanceId).lean().catch(() => null);
+      if (!attDoc || (attDoc.status !== 'PRESENT' && attDoc.status !== 'ABSENT')) {
+        await this.reverseTeacherEarning(record.attendanceId, 'ATTENDANCE_EXEMPT_OR_CLEARED');
+        updatedCount++;
+        continue;
+      }
+      const attStatus = attDoc.status === 'ABSENT' ? 'ABSENT' : 'PRESENT';
       await this.recordTeacherEarning({
         teacherId: record.teacherId,
         studentId: record.studentId,
         groupId: record.groupId,
         attendanceId: record.attendanceId,
         classDate: record.classDate,
-        attendanceStatus: record.attendanceStatus || 'PRESENT',
+        attendanceStatus: attStatus,
       });
       updatedCount++;
     }
@@ -148,7 +298,201 @@ class PayoutService {
   }
 
   /**
-   * 3. Lock / Validate Payouts
+   * 2C. Recalculate ONLY unvalidated PENDING payouts for a single student
+   * (Used when an admin explicitly opts in after updating a student's fee/frequencyRate.)
+   */
+  async recalculatePendingForStudent(studentId) {
+    if (!studentId) return { updatedCount: 0 };
+    const pendingRecords = await TeacherLedger.find({
+      studentId: toIdMatch(studentId),
+      status: 'PENDING',
+    }).lean();
+
+    return await this.recalculateLedgerRecords(pendingRecords);
+  }
+
+  /**
+   * 2D. Recalculate ONLY unvalidated PENDING payouts for a single teacher
+   * (Used when an admin updates a teacher's payoutType, commissionPercentage, or hourlyOrClassRate.)
+   */
+  async recalculatePendingForTeacher(teacherId) {
+    if (!teacherId) return { updatedCount: 0 };
+    const pendingRecords = await TeacherLedger.find({
+      teacherId: toIdMatch(teacherId),
+      status: 'PENDING',
+    }).lean();
+
+    return await this.recalculateLedgerRecords(pendingRecords);
+  }
+
+  /**
+   * 2E. Batch-sync any unvalidated PENDING ledger rows whose stored snapshot differs
+   * from current Teacher settings (payoutType, commissionPercentage, hourlyOrClassRate)
+   * or Student settings (fee, frequencyRate). Leaves VALIDATED/PROCESSED rows immutable.
+   */
+  async syncStalePendingEntries(baseFilter = {}) {
+    if (baseFilter.status && baseFilter.status !== 'PENDING') {
+      return { updatedCount: 0 };
+    }
+
+    const pendingQuery = { ...baseFilter, status: 'PENDING' };
+    const pendingRows = await TeacherLedger.find(pendingQuery).lean();
+    if (!Array.isArray(pendingRows) || pendingRows.length === 0) {
+      return { updatedCount: 0 };
+    }
+
+    const teacherIds = [...new Set(pendingRows.map((r) => r.teacherId?.toString()).filter(Boolean))];
+    const studentIds = [...new Set(pendingRows.map((r) => r.studentId?.toString()).filter(Boolean))];
+    const groupIds = [...new Set(pendingRows.map((r) => r.groupId?.toString()).filter(Boolean))];
+
+    const teacherQueryIds = teacherIds.flatMap(toIdCandidates);
+    const studentQueryIds = studentIds.flatMap(toIdCandidates);
+    const groupQueryIds = groupIds.flatMap(toIdCandidates);
+
+    const [teachersT, teachersU, studentsS, studentsU] = await Promise.all([
+      teacherQueryIds.length ? Teacher.find({ _id: { $in: teacherQueryIds } }).lean().catch(() => []) : [],
+      teacherQueryIds.length ? User.find({ _id: { $in: teacherQueryIds } }).lean().catch(() => []) : [],
+      studentQueryIds.length ? Student.find({ _id: { $in: studentQueryIds } }).lean().catch(() => []) : [],
+      studentQueryIds.length ? User.find({ _id: { $in: studentQueryIds } }).lean().catch(() => []) : [],
+    ]);
+
+    const teacherMap = new Map();
+    teachersU.forEach((t) => teacherMap.set(t._id.toString(), t));
+    teachersT.forEach((t) => teacherMap.set(t._id.toString(), { ...teacherMap.get(t._id.toString()), ...t }));
+
+    // Fallback via Group.teacherId if a legacy ledger entry points to an unmatched teacherId
+    const missingTeacherGroupIds = groupQueryIds.length > 0 && teacherIds.some((id) => !teacherMap.has(id))
+      ? groupQueryIds
+      : [];
+    if (missingTeacherGroupIds.length > 0) {
+      const groups = await Group.find({ _id: { $in: missingTeacherGroupIds } }).lean().catch(() => []);
+      const fallbackTIds = [...new Set(groups.map((g) => g.teacherId?.toString()).filter(Boolean))];
+      if (fallbackTIds.length > 0) {
+        const fbQueryIds = fallbackTIds.flatMap(toIdCandidates);
+        const fbTeachers = await Teacher.find({ _id: { $in: fbQueryIds } }).lean().catch(() => []);
+        const fbMap = new Map(fbTeachers.map((t) => [t._id.toString(), t]));
+        groups.forEach((g) => {
+          const ft = fbMap.get(g.teacherId?.toString());
+          if (ft && g._id) {
+            teacherMap.set(`group:${g._id.toString()}`, ft);
+          }
+        });
+      }
+    }
+
+    const studentMap = new Map();
+    studentsU.forEach((s) => studentMap.set(s._id.toString(), s));
+    studentsS.forEach((s) => studentMap.set(s._id.toString(), { ...studentMap.get(s._id.toString()), ...s }));
+
+    // Collect active siblings for CLASS_RATE teachers so multi-student class totals match classRate
+    const classRateTeacherIds = [];
+    for (const r of pendingRows) {
+      const tId = r.teacherId?.toString();
+      const gId = r.groupId?.toString();
+      const tDoc = teacherMap.get(tId) || (gId ? teacherMap.get(`group:${gId}`) : null);
+      if (tDoc && normalizeTeacherCompConfig(tDoc).payoutModel === 'CLASS_RATE' && tId) {
+        classRateTeacherIds.push(...toIdCandidates(tId));
+      }
+    }
+
+    const sessionMap = new Map();
+    const recordSessionRow = (row) => {
+      if (!row || row.status === 'REVERSED' || row.status === 'CANCELLED') return;
+      const tId = row.teacherId?.toString();
+      const gId = row.groupId?.toString();
+      const dStr = extractUtcDateStr(row.classDate || row.createdAt);
+      if (!tId || !gId || !dStr) return;
+      const key = `${tId}__${gId}__${dStr}`;
+      if (!sessionMap.has(key)) {
+        sessionMap.set(key, { seenIds: new Set(), rows: [], totalAmount: 0 });
+      }
+      const bucket = sessionMap.get(key);
+      const rId = row._id?.toString();
+      if (rId && bucket.seenIds.has(rId)) return;
+      if (rId) bucket.seenIds.add(rId);
+      bucket.rows.push(row);
+      bucket.totalAmount += Number(row.calculatedAmount) || 0;
+    };
+
+    if (classRateTeacherIds.length > 0 && groupQueryIds.length > 0) {
+      const activeSiblings = await TeacherLedger.find({
+        teacherId: { $in: [...new Set(classRateTeacherIds)] },
+        groupId: { $in: groupQueryIds },
+        status: { $in: ['PENDING', 'VALIDATED', 'PROCESSED'] },
+      }).lean().catch(() => []);
+      activeSiblings.forEach(recordSessionRow);
+    }
+    pendingRows.forEach(recordSessionRow);
+
+    const staleAttendanceSet = new Set();
+    const staleRows = [];
+    const enqueueStale = (row) => {
+      const attKey = row?.attendanceId?.toString();
+      if (!attKey || staleAttendanceSet.has(attKey)) return;
+      staleAttendanceSet.add(attKey);
+      staleRows.push(row);
+    };
+
+    for (const r of pendingRows) {
+      const tId = r.teacherId?.toString();
+      const sId = r.studentId?.toString();
+      const gId = r.groupId?.toString();
+      const tDoc = teacherMap.get(tId) || (gId ? teacherMap.get(`group:${gId}`) : null);
+      const sDoc = studentMap.get(sId);
+
+      const sMetrics = resolveStudentBillingMetrics(sDoc);
+      const tComp = tDoc
+        ? normalizeTeacherCompConfig(tDoc)
+        : {
+            payoutModel: r.payoutModel || 'COMMISSION',
+            commissionPercent: hasExplicitNumber(r.commissionPercent) ? Number(r.commissionPercent) : 50,
+            classRate: hasExplicitNumber(r.calculatedAmount) ? Number(r.calculatedAmount) : 500,
+          };
+
+      if (tComp.payoutModel === 'COMMISSION') {
+        const expectedAmt = Math.round((sMetrics.effectiveClassFee * tComp.commissionPercent) / 100);
+        const expectedFormula = `(₹${sMetrics.studentFee} ÷ ${sMetrics.frequencyRate}) × ${tComp.commissionPercent}% = ₹${expectedAmt}`;
+        const mismatch =
+          r.payoutModel !== 'COMMISSION' ||
+          (sDoc && (Number(r.studentFee) !== sMetrics.studentFee || Number(r.totalPackageClasses) !== sMetrics.frequencyRate)) ||
+          Number(r.commissionPercent) !== tComp.commissionPercent ||
+          Number(r.calculatedAmount) !== expectedAmt ||
+          String(r.calculationFormula || '') !== expectedFormula;
+        if (mismatch) {
+          enqueueStale(r);
+        }
+      } else {
+        const dStr = extractUtcDateStr(r.classDate || r.createdAt);
+        const bucket = (tId && gId && dStr && sessionMap.get(`${tId}__${gId}__${dStr}`)) || {
+          rows: [r],
+          totalAmount: Number(r.calculatedAmount) || 0,
+        };
+        const targetRate = Math.round(tComp.classRate);
+        const activeCount = bucket.rows.length || 1;
+        const expectedFormula =
+          activeCount <= 1
+            ? `₹${targetRate} Fixed Rate / Class`
+            : `₹${targetRate} Fixed Rate / Class (${activeCount} students)`;
+        const mismatch =
+          r.payoutModel !== 'CLASS_RATE' ||
+          Math.round(bucket.totalAmount) !== targetRate ||
+          String(r.calculationFormula || '') !== expectedFormula;
+        if (mismatch) {
+          bucket.rows.filter((sr) => sr.status === 'PENDING').forEach(enqueueStale);
+          enqueueStale(r);
+        }
+      }
+    }
+
+    if (staleRows.length === 0) {
+      return { updatedCount: 0 };
+    }
+
+    return await this.recalculateLedgerRecords(staleRows);
+  }
+
+  /**
+   * 3. Validate Pending Payouts
    * Transitions earnings from PENDING to VALIDATED
    */
   async validatePayouts(ledgerIds = []) {
@@ -170,19 +514,11 @@ class PayoutService {
   async validateTeacherPayouts({ teacherId, startDate, endDate } = {}) {
     const filter = { status: 'PENDING' };
     if (teacherId && teacherId !== 'ALL') {
-      const tIdObj = mongoose.Types.ObjectId.isValid(teacherId)
-        ? [teacherId.toString(), new mongoose.Types.ObjectId(teacherId)]
-        : [teacherId.toString()];
-      filter.teacherId = { $in: tIdObj };
+      filter.teacherId = toIdMatch(teacherId);
     }
-    if (startDate || endDate) {
-      filter.classDate = {};
-      if (startDate) filter.classDate.$gte = new Date(startDate);
-      if (endDate) {
-        const e = new Date(endDate);
-        e.setHours(23, 59, 59, 999);
-        filter.classDate.$lte = e;
-      }
+    const utcRange = toUtcDateRange(startDate, endDate);
+    if (utcRange) {
+      filter.classDate = utcRange;
     }
     return await TeacherLedger.updateMany(filter, {
       $set: {
@@ -211,22 +547,13 @@ class PayoutService {
 
     // If teacherId is provided without explicit ledgerIds, find all unpaid records for this teacher
     if (targetIds.length === 0 && teacherId) {
-      const tIdObj = mongoose.Types.ObjectId.isValid(teacherId)
-        ? [teacherId.toString(), new mongoose.Types.ObjectId(teacherId)]
-        : [teacherId.toString()];
-
       const query = {
-        teacherId: { $in: tIdObj },
+        teacherId: toIdMatch(teacherId),
         status: { $in: ['PENDING', 'VALIDATED'] },
       };
-      if (startDate || endDate) {
-        query.classDate = {};
-        if (startDate) query.classDate.$gte = new Date(startDate);
-        if (endDate) {
-          const e = new Date(endDate);
-          e.setHours(23, 59, 59, 999);
-          query.classDate.$lte = e;
-        }
+      const utcRange = toUtcDateRange(startDate, endDate);
+      if (utcRange) {
+        query.classDate = utcRange;
       }
       const pendingRecords = await TeacherLedger.find(query, '_id').lean();
       targetIds = pendingRecords.map((r) => r._id);
@@ -273,6 +600,7 @@ class PayoutService {
    * 5. Get Aggregate Payout Statistics
    */
   async getPayoutStats(filter = {}) {
+    await this.syncStalePendingEntries(filter);
     const records = await TeacherLedger.find(filter).lean();
     let totalAccrued = 0;
     let pendingAmount = 0;
@@ -333,6 +661,7 @@ class PayoutService {
    * Groups classes, sessions, and revenue by Teacher AND by each Batch they teach
    */
   async getTeachersSummary(filter = {}) {
+    await this.syncStalePendingEntries(filter);
     const records = await TeacherLedger.find(filter)
       .sort({ classDate: -1, createdAt: -1 })
       .lean();
@@ -457,6 +786,7 @@ class PayoutService {
             classDate: r.classDate || r.createdAt,
             dateKey: dateStr,
             sessionTime: r.sessionTime || '',
+            payoutModel: r.payoutModel || 'COMMISSION',
             calculatedAmount: 0,
             status: r.status,
             studentsCount: 0,
@@ -565,6 +895,7 @@ class PayoutService {
       // Sort batches: most active first
       batchesList.sort((a, b) => b.classesCount - a.classesCount || a.groupTitle.localeCompare(b.groupTitle));
 
+      const resolvedComp = normalizeTeacherCompConfig(tDoc);
       results.push({
         teacherId: tId,
         teacher: {
@@ -574,9 +905,9 @@ class PayoutService {
           phoneNumber: tDoc?.phoneNumber || tDoc?.phone || '',
           email: tDoc?.email || '',
           subject: tDoc?.subject || tDoc?.specialization || tDoc?.instruments?.[0] || 'Music',
-          payoutType: tDoc?.payoutType === 'CLASS_RATE' ? 'CLASS_RATE' : 'COMMISSION',
-          commissionPercentage: tDoc?.payoutType === 'CLASS_RATE' ? 0 : (tDoc?.commissionPercentage || 50),
-          hourlyOrClassRate: tDoc?.payoutType === 'CLASS_RATE' ? (tDoc?.hourlyOrClassRate || 500) : 0,
+          payoutType: resolvedComp.payoutModel,
+          commissionPercentage: resolvedComp.commissionPercent,
+          hourlyOrClassRate: resolvedComp.payoutModel === 'CLASS_RATE' ? resolvedComp.classRate : 0,
           upiId: tDoc?.upiId || '',
           bankDetails: {
             accountNumber: tDoc?.bankAccountNumber || '',
@@ -660,17 +991,12 @@ class PayoutService {
     const query = { status: 'PROCESSED' };
 
     if (filter.teacherId && filter.teacherId !== 'ALL') {
-      query.teacherId = filter.teacherId;
+      query.teacherId = toIdMatch(filter.teacherId);
     }
 
-    if (filter.startDate || filter.endDate) {
-      query.processedAt = {};
-      if (filter.startDate) query.processedAt.$gte = new Date(filter.startDate);
-      if (filter.endDate) {
-        const e = new Date(filter.endDate);
-        e.setHours(23, 59, 59, 999);
-        query.processedAt.$lte = e;
-      }
+    const utcProcessedRange = toUtcDateRange(filter.startDate, filter.endDate);
+    if (utcProcessedRange) {
+      query.processedAt = utcProcessedRange;
     }
 
     const records = await TeacherLedger.find(query).sort({ processedAt: -1 }).lean();
@@ -748,6 +1074,7 @@ class PayoutService {
     for (const [tId, item] of teacherMap.entries()) {
       if (tId === 'unknown') continue;
       const tDoc = identityMap.get(tId);
+      const resolvedComp = normalizeTeacherCompConfig(tDoc);
       teacherSummaries.push({
         teacherId: tId,
         teacher: {
@@ -757,9 +1084,9 @@ class PayoutService {
           phoneNumber: tDoc?.phoneNumber || tDoc?.phone || '',
           email: tDoc?.email || '',
           subject: tDoc?.subject || tDoc?.specialization || tDoc?.instruments?.[0] || 'Music',
-          payoutType: tDoc?.payoutType === 'CLASS_RATE' ? 'CLASS_RATE' : 'COMMISSION',
-          commissionPercentage: tDoc?.payoutType === 'CLASS_RATE' ? 0 : (tDoc?.commissionPercentage || 50),
-          hourlyOrClassRate: tDoc?.payoutType === 'CLASS_RATE' ? (tDoc?.hourlyOrClassRate || 500) : 0,
+          payoutType: resolvedComp.payoutModel,
+          commissionPercentage: resolvedComp.commissionPercent,
+          hourlyOrClassRate: resolvedComp.payoutModel === 'CLASS_RATE' ? resolvedComp.classRate : 0,
         },
         totalDisbursed: item.totalDisbursed,
         totalSessions: item.totalSessions,
@@ -788,4 +1115,12 @@ class PayoutService {
   }
 }
 
-module.exports = new PayoutService();
+const payoutService = new PayoutService();
+payoutService.toIdCandidates = toIdCandidates;
+payoutService.toIdMatch = toIdMatch;
+payoutService.toUtcDateRange = toUtcDateRange;
+payoutService.extractUtcDateStr = extractUtcDateStr;
+payoutService.hasExplicitNumber = hasExplicitNumber;
+payoutService.normalizeTeacherCompConfig = normalizeTeacherCompConfig;
+
+module.exports = payoutService;

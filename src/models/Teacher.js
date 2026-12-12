@@ -146,6 +146,38 @@ const TeacherSchema = new mongoose.Schema(
       type: String,
       default: '',
     },
+    averageRating: {
+      type: Number,
+      default: 0,
+      min: 0,
+      max: 5,
+    },
+    totalRatings: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
+    ratingBreakdown: {
+      type: mongoose.Schema.Types.Mixed,
+      default: { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 },
+    },
+    chatLabels: {
+      type: [
+        {
+          _id: false,
+          id: { type: String, required: true, trim: true },
+          name: { type: String, required: true, trim: true },
+          colorValue: { type: Number, default: 0xFF2563EB },
+          iconKey: { type: String, default: 'label', trim: true },
+          iconCode: { type: Number, default: 0 },
+        },
+      ],
+      default: [],
+    },
+    chatLabelAssignments: {
+      type: mongoose.Schema.Types.Mixed,
+      default: {},
+    },
   },
   {
     timestamps: true,
