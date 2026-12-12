@@ -109,6 +109,64 @@ const collectGroupTeacherIds = (group) => {
   return Array.from(ids);
 };
 
+const formatGroupScheduleTime = (g) => {
+  if (!g) return '';
+  if (g.schedule?.hasTime && g.schedule?.timeStr) return g.schedule.timeStr;
+  if (g.schedule?.startTime && g.schedule?.endTime) {
+    return `${g.schedule.startTime} - ${g.schedule.endTime}`;
+  }
+  return g.scheduleTime || '';
+};
+
+const serializeRatingDoc = (r, { studentById, groupById, teacherById, startKey, endKey }) => {
+  const gId = (r.groupId?._id || r.groupId || '').toString();
+  const sId = (r.studentId?._id || r.studentId || '').toString();
+  const tId = (r.teacherId?._id || r.teacherId || '').toString();
+  const gDoc = groupById.get(gId);
+  const sDoc = studentById.get(sId);
+  const tDoc = teacherById.get(tId);
+  const dk = String(r.sessionDateKey || '').trim() || toIsoDateKey(r.classDate || r.createdAt);
+  const inSelectedPeriod = Boolean(dk && startKey && endKey && dk >= startKey && dk <= endKey);
+
+  return {
+    id: r._id?.toString() || `${tId}_${gId}_${sId}_${dk}`,
+    teacherId: tId,
+    teacherName: r.teacherName || tDoc?.name || 'Teacher',
+    groupId: gId,
+    batchTitle: r.batchTitle || gDoc?.title || 'Class Batch',
+    batchCode: gDoc?.code || '',
+    studentId: sId,
+    studentName: sDoc?.name || r.studentName || 'Student',
+    studentPhone: sDoc?.phoneNumber || '',
+    studentStatus: sDoc?.status || '',
+    rating: Number(r.rating || 0),
+    comment: r.comment || '',
+    classTopic: r.classTopic || '',
+    sessionDateKey: dk,
+    inSelectedPeriod,
+    createdAt: r.createdAt || r.classDate || null,
+  };
+};
+
+const buildRatingStats = (list = []) => {
+  const breakdown = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 };
+  let sum = 0;
+  let count = 0;
+  for (const r of list) {
+    const val = Math.round(Number(r.rating) || 0);
+    if (val >= 1 && val <= 5) {
+      breakdown[val] = (breakdown[val] || 0) + 1;
+      sum += val;
+      count += 1;
+    }
+  }
+  return {
+    count,
+    average: count > 0 ? Number((sum / count).toFixed(1)) : 0,
+    breakdown,
+  };
+};
+
 /**
  * GET /api/v1/reports/teachers
  * Comprehensive Weekly / Monthly / Custom Teacher Performance Report
@@ -137,6 +195,14 @@ const getTeacherReports = async (req, res, next) => {
       groupQuery._id = filterGroupId;
     }
 
+    const ratingQuery = {};
+    if (filterTeacherId && filterTeacherId !== 'ALL') {
+      ratingQuery.teacherId = filterTeacherId;
+    }
+    if (filterGroupId && filterGroupId !== 'ALL') {
+      ratingQuery.groupId = filterGroupId;
+    }
+
     const [
       teachers,
       groups,
@@ -144,7 +210,7 @@ const getTeacherReports = async (req, res, next) => {
       attendances,
       sessionLogs,
       topics,
-      ratings,
+      allRawRatings,
       noteMessages,
     ] = await Promise.all([
       Teacher.find(teacherQuery)
@@ -152,7 +218,7 @@ const getTeacherReports = async (req, res, next) => {
         .sort({ name: 1 })
         .lean(),
       Group.find(groupQuery)
-        .select('title code subject level teacherId teacherIds teacherName studentIds resources status isActive schedule')
+        .select('title code subject level teacherId teacherIds teacherName studentIds resources status isActive schedule scheduleTime')
         .lean(),
       Student.find({})
         .select('name phoneNumber email status isActive teacherName teachers batchName updatedAt createdAt')
@@ -176,11 +242,9 @@ const getTeacherReports = async (req, res, next) => {
         .select('groupId teacherId classDateKey topic sharedToChat')
         .lean()
         .catch(() => []),
-      TeacherRating.find({
-        sessionDateKey: { $gte: range.startKey, $lte: range.endKey },
-        ...(filterGroupId && filterGroupId !== 'ALL' ? { groupId: filterGroupId } : {}),
-      })
-        .select('groupId teacherId sessionDateKey rating comment studentName batchTitle classTopic')
+      TeacherRating.find(ratingQuery)
+        .select('groupId teacherId studentId sessionDateKey classDate rating comment studentName teacherName batchTitle classTopic createdAt')
+        .sort({ sessionDateKey: -1, createdAt: -1 })
         .lean()
         .catch(() => []),
       Message.find({
@@ -198,8 +262,20 @@ const getTeacherReports = async (req, res, next) => {
         .catch(() => []),
     ]);
 
+    const teacherById = new Map(teachers.map((t) => [t._id.toString(), t]));
     const groupById = new Map(groups.map((g) => [g._id.toString(), g]));
     const studentById = new Map(students.map((s) => [s._id.toString(), s]));
+
+    const serializedRatings = (allRawRatings || []).map((r) =>
+      serializeRatingDoc(r, {
+        studentById,
+        groupById,
+        teacherById,
+        startKey: range.startKey,
+        endKey: range.endKey,
+      })
+    );
+    const periodRatingsList = serializedRatings.filter((r) => r.inSelectedPeriod);
 
     // Index groups per teacherId
     const groupsByTeacher = new Map();
@@ -227,17 +303,27 @@ const getTeacherReports = async (req, res, next) => {
       const ensureBatchStat = (gId) => {
         if (!batchStatsMap.has(gId)) {
           const g = groupById.get(gId);
+          const leadTid = (g?.teacherId?._id || g?.teacherId || '').toString();
           batchStatsMap.set(gId, {
             groupId: gId,
             title: g?.title || 'Class Batch',
             code: g?.code || '',
             subject: g?.subject || '',
+            level: g?.level || '',
+            scheduleTime: formatGroupScheduleTime(g),
+            role: !leadTid || leadTid === tid ? 'Lead Teacher' : 'Co-Teacher',
             conductedKeys: new Set(),
             cancelledClasses: 0,
             rescheduledClasses: 0,
             lateJoinCount: 0,
+            totalLateMinutes: 0,
             earlyEndCount: 0,
+            totalEarlyEndMinutes: 0,
             otherIssuesCount: 0,
+            notesKeys: new Set(),
+            resourceNotesCount: 0,
+            chatNotesCount: 0,
+            topics: [],
             presentCount: 0,
             absentCount: 0,
             leaveCount: 0,
@@ -317,14 +403,17 @@ const getTeacherReports = async (req, res, next) => {
           lateJoinCount += 1;
           totalLateMinutes += Number(log.lateMinutes) || 0;
           bStat.lateJoinCount += 1;
+          bStat.totalLateMinutes += Number(log.lateMinutes) || 0;
         }
         if (log.earlyEnd) {
           earlyEndCount += 1;
           totalEarlyEndMinutes += Number(log.earlyEndMinutes) || 0;
           bStat.earlyEndCount += 1;
+          bStat.totalEarlyEndMinutes += Number(log.earlyEndMinutes) || 0;
         }
         if (log.notesSent && dk) {
           notesSessionKeys.add(`${gId}_${dk}`);
+          bStat.notesKeys.add(dk);
         }
         if (log.otherIssue) {
           otherIssuesCount += 1;
@@ -344,6 +433,7 @@ const getTeacherReports = async (req, res, next) => {
       let resourceNotesCount = 0;
       for (const g of assignedGroups) {
         const gId = g._id.toString();
+        const bStat = ensureBatchStat(gId);
         if (Array.isArray(g.resources)) {
           for (const resItem of g.resources) {
             const created = resItem.createdAt ? new Date(resItem.createdAt) : null;
@@ -351,8 +441,12 @@ const getTeacherReports = async (req, res, next) => {
             const addedBy = String(resItem.addedBy || '').trim().toLowerCase();
             if (!addedBy || addedBy === tNameLower || addedBy.includes(tNameLower) || assignedGroups.length > 0) {
               resourceNotesCount += 1;
+              bStat.resourceNotesCount += 1;
               const dk = toIsoDateKey(created);
-              if (dk) notesSessionKeys.add(`${gId}_${dk}`);
+              if (dk) {
+                notesSessionKeys.add(`${gId}_${dk}`);
+                bStat.notesKeys.add(dk);
+              }
             }
           }
         }
@@ -364,8 +458,13 @@ const getTeacherReports = async (req, res, next) => {
         const senderId = (msg.senderId?._id || msg.senderId || '').toString();
         if (senderId === tid || (assignedGroupIds.has(gId) && (msg.senderName || '').trim().toLowerCase() === tNameLower)) {
           chatNotesCount += 1;
+          const bStat = ensureBatchStat(gId);
+          bStat.chatNotesCount += 1;
           const dk = toIsoDateKey(msg.createdAt);
-          if (dk) notesSessionKeys.add(`${gId}_${dk}`);
+          if (dk) {
+            notesSessionKeys.add(`${gId}_${dk}`);
+            bStat.notesKeys.add(dk);
+          }
         }
       }
 
@@ -375,21 +474,24 @@ const getTeacherReports = async (req, res, next) => {
         const tpTeacherId = (tp.teacherId?._id || tp.teacherId || '').toString();
         return (tpTeacherId === tid || (!tpTeacherId && assignedGroupIds.has(gId))) && tp.topic && tp.topic.trim();
       });
+      for (const tp of teacherTopics) {
+        const gId = (tp.groupId?._id || tp.groupId || '').toString();
+        ensureBatchStat(gId).topics.push({
+          classDateKey: tp.classDateKey || '',
+          topic: tp.topic.trim(),
+        });
+      }
 
-      // 5. Student Ratings in period
-      const teacherPeriodRatings = ratings.filter(
-        (r) => (r.teacherId?._id || r.teacherId || '').toString() === tid
-      );
-      const periodRatingCount = teacherPeriodRatings.length;
+      // 5. Student Ratings in period & all-time attribution
+      const teacherAllRatings = serializedRatings.filter((r) => r.teacherId === tid);
+      const teacherPeriodRatings = teacherAllRatings.filter((r) => r.inSelectedPeriod);
+      const periodRatingStats = buildRatingStats(teacherPeriodRatings);
+      const allTimeRatingStats = buildRatingStats(teacherAllRatings);
+      const overallAvgRating =
+        allTimeRatingStats.count > 0 ? allTimeRatingStats.average : Number(t.averageRating || 0);
+      const periodRatingCount = periodRatingStats.count;
       const periodAvgRating =
-        periodRatingCount > 0
-          ? Number(
-              (
-                teacherPeriodRatings.reduce((acc, r) => acc + (Number(r.rating) || 0), 0) /
-                periodRatingCount
-              ).toFixed(1)
-            )
-          : Number(t.averageRating || 0);
+        periodRatingCount > 0 ? periodRatingStats.average : overallAvgRating;
 
       // 6. Student Drop (Left Student) Ratio across teacher's batches & teacher-linked students
       const teacherStudentMap = new Map();
@@ -437,6 +539,84 @@ const getTeacherReports = async (req, res, next) => {
 
       const notesSentCount = Math.max(notesSessionKeys.size, resourceNotesCount + chatNotesCount);
 
+      const enrichedBatches = Array.from(batchStatsMap.values()).map((b) => {
+        const gDoc = groupById.get(b.groupId);
+        const batchStudentMap = new Map();
+        if (Array.isArray(gDoc?.studentIds)) {
+          for (const rawSid of gDoc.studentIds) {
+            const sid = (rawSid?._id || rawSid || '').toString();
+            const sDoc = studentById.get(sid);
+            if (sDoc) batchStudentMap.set(sid, sDoc);
+          }
+        }
+        const batchStudents = Array.from(batchStudentMap.values());
+        const batchLeftDocs = batchStudents.filter((s) => s.status === 'Left' || s.isActive === false);
+        const batchTotalStudents = batchStudents.length;
+        const batchLeftCount = batchLeftDocs.length;
+        const batchActiveStudents = Math.max(0, batchTotalStudents - batchLeftCount);
+        const batchDropRatioPct =
+          batchTotalStudents > 0 ? Number(((batchLeftCount / batchTotalStudents) * 100).toFixed(1)) : 0;
+
+        const bTotalMarks = b.presentCount + b.absentCount + b.leaveCount;
+        const bPresentRatioPct = bTotalMarks > 0 ? Number(((b.presentCount / bTotalMarks) * 100).toFixed(1)) : 0;
+        const bAbsentRatioPct = bTotalMarks > 0 ? Number(((b.absentCount / bTotalMarks) * 100).toFixed(1)) : 0;
+        const bNotesSentCount = Math.max(b.notesKeys.size, b.resourceNotesCount + b.chatNotesCount);
+
+        const batchAllRatings = teacherAllRatings.filter((r) => r.groupId === b.groupId);
+        const batchPeriodRatings = batchAllRatings.filter((r) => r.inSelectedPeriod);
+        const bPeriodRateStats = buildRatingStats(batchPeriodRatings);
+        const bAllTimeRateStats = buildRatingStats(batchAllRatings);
+        const bAverageRating =
+          bPeriodRateStats.count > 0 ? bPeriodRateStats.average : bAllTimeRateStats.average;
+
+        return {
+          groupId: b.groupId,
+          teacherId: tid,
+          teacherName: t.name || 'Teacher',
+          title: b.title,
+          code: b.code,
+          subject: b.subject,
+          level: b.level,
+          scheduleTime: b.scheduleTime,
+          role: b.role,
+          conductedClasses: b.conductedKeys.size,
+          cancelledClasses: b.cancelledClasses,
+          rescheduledClasses: b.rescheduledClasses,
+          lateJoinCount: b.lateJoinCount,
+          avgLateMinutes: b.lateJoinCount > 0 ? Math.round(b.totalLateMinutes / b.lateJoinCount) : 0,
+          earlyEndCount: b.earlyEndCount,
+          avgEarlyEndMinutes: b.earlyEndCount > 0 ? Math.round(b.totalEarlyEndMinutes / b.earlyEndCount) : 0,
+          notesSentCount: bNotesSentCount,
+          topicsLoggedCount: b.topics.length,
+          topics: b.topics,
+          otherIssuesCount: b.otherIssuesCount,
+          presentCount: b.presentCount,
+          absentCount: b.absentCount,
+          leaveCount: b.leaveCount,
+          totalAttendanceMarks: bTotalMarks,
+          presentRatioPct: bPresentRatioPct,
+          absentRatioPct: bAbsentRatioPct,
+          totalStudents: batchTotalStudents,
+          activeStudents: batchActiveStudents,
+          leftStudents: batchLeftCount,
+          dropRatioPct: batchDropRatioPct,
+          leftStudentList: batchLeftDocs.map((s) => ({
+            id: s._id.toString(),
+            name: s.name || 'Student',
+            phoneNumber: s.phoneNumber || '',
+            status: s.status || 'Left',
+          })),
+          averageRating: bAverageRating,
+          periodAverageRating: bPeriodRateStats.average,
+          periodRatingsCount: bPeriodRateStats.count,
+          allTimeAverageRating: bAllTimeRateStats.average,
+          allTimeRatingsCount: bAllTimeRateStats.count,
+          ratingBreakdown: bPeriodRateStats.count > 0 ? bPeriodRateStats.breakdown : bAllTimeRateStats.breakdown,
+          ratings: batchPeriodRatings,
+          allRatings: batchAllRatings,
+        };
+      });
+
       return {
         teacherId: tid,
         name: t.name || 'Teacher',
@@ -471,27 +651,15 @@ const getTeacherReports = async (req, res, next) => {
         leftStudents: leftStudentsCount,
         dropRatioPct,
         averageRating: periodAvgRating,
+        periodAverageRating: periodRatingStats.average,
         periodRatingsCount: periodRatingCount,
-        totalRatingsAllTime: Number(t.totalRatings || 0),
-        batches: Array.from(batchStatsMap.values()).map((b) => {
-          const bTotal = b.presentCount + b.absentCount + b.leaveCount;
-          return {
-            groupId: b.groupId,
-            title: b.title,
-            code: b.code,
-            subject: b.subject,
-            conductedClasses: b.conductedKeys.size,
-            cancelledClasses: b.cancelledClasses,
-            rescheduledClasses: b.rescheduledClasses,
-            lateJoinCount: b.lateJoinCount,
-            earlyEndCount: b.earlyEndCount,
-            otherIssuesCount: b.otherIssuesCount,
-            presentCount: b.presentCount,
-            absentCount: b.absentCount,
-            leaveCount: b.leaveCount,
-            presentRatioPct: bTotal > 0 ? Number(((b.presentCount / bTotal) * 100).toFixed(1)) : 0,
-          };
-        }),
+        overallAverageRating: overallAvgRating,
+        totalRatingsAllTime: Math.max(allTimeRatingStats.count, Number(t.totalRatings || 0)),
+        ratingBreakdown: periodRatingCount > 0 ? periodRatingStats.breakdown : allTimeRatingStats.breakdown,
+        allTimeRatingBreakdown: allTimeRatingStats.breakdown,
+        ratings: teacherPeriodRatings,
+        allRatings: teacherAllRatings,
+        batches: enrichedBatches,
         sessionLogs: teacherLogs.map((l) => ({
           id: l._id?.toString() || '',
           groupId: (l.groupId?._id || l.groupId || '').toString(),
@@ -521,10 +689,15 @@ const getTeacherReports = async (req, res, next) => {
       };
     });
 
+    const batchReports = teacherRows.flatMap((t) => t.batches || []);
+    const overallSummaryPeriodRate = buildRatingStats(periodRatingsList);
+    const overallSummaryAllRate = buildRatingStats(serializedRatings);
+
     // Aggregate Academy Summary
     const summary = teacherRows.reduce(
       (acc, r) => {
         acc.totalTeachers += 1;
+        acc.totalBatchesCount += (r.batches || []).length;
         acc.conductedClasses += r.conductedClasses;
         acc.cancelledClasses += r.cancelledClasses;
         acc.lateJoinCount += r.lateJoinCount;
@@ -541,6 +714,7 @@ const getTeacherReports = async (req, res, next) => {
       },
       {
         totalTeachers: 0,
+        totalBatchesCount: 0,
         conductedClasses: 0,
         cancelledClasses: 0,
         lateJoinCount: 0,
@@ -563,11 +737,22 @@ const getTeacherReports = async (req, res, next) => {
       summary.totalStudents > 0
         ? Number(((summary.leftStudents / summary.totalStudents) * 100).toFixed(1))
         : 0;
+    summary.periodRatingsCount = overallSummaryPeriodRate.count;
+    summary.periodAverageRating = overallSummaryPeriodRate.average;
+    summary.totalRatingsAllTime = overallSummaryAllRate.count;
+    summary.overallAverageRating = overallSummaryAllRate.average;
+    summary.averageRating =
+      overallSummaryPeriodRate.count > 0 ? overallSummaryPeriodRate.average : overallSummaryAllRate.average;
+    summary.ratingBreakdown =
+      overallSummaryPeriodRate.count > 0 ? overallSummaryPeriodRate.breakdown : overallSummaryAllRate.breakdown;
+    summary.allTimeRatingBreakdown = overallSummaryAllRate.breakdown;
 
     return successResponse(res, {
       range,
       summary,
       teachers: teacherRows,
+      batchReports,
+      studentRatings: serializedRatings,
     });
   } catch (err) {
     next(err);
