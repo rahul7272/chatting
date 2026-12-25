@@ -279,9 +279,21 @@ const googleAuth = async (req, res, next) => {
       try {
         decoded = await verifyGoogleOrFirebaseToken(idToken);
       } catch (tokenErr) {
+        let tokenAud = '';
+        let tokenIss = '';
+        try {
+          const payloadPart = String(idToken).split('.')[1];
+          if (payloadPart) {
+            const claims = JSON.parse(Buffer.from(payloadPart, 'base64url').toString('utf8'));
+            tokenAud = String(claims?.aud || '');
+            tokenIss = String(claims?.iss || '');
+          }
+        } catch (_) {}
         logger.warn('[GoogleAuth] ID token verification failed', {
           reason: tokenErr?.message || 'unknown_error',
           code: tokenErr?.code || tokenErr?.name || 'TOKEN_VERIFY_ERROR',
+          tokenAud,
+          tokenIss,
           role: targetRole,
         });
         return errorResponse(

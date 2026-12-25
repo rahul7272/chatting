@@ -6,6 +6,7 @@ const path = require('path');
 const fs = require('fs');
 const mongoose = require('mongoose');
 const routes = require('./routes');
+const publicRoutes = require('./routes/public.routes');
 const errorHandler = require('./middleware/error.middleware');
 const { idempotency } = require('./middleware/idempotency.middleware');
 const maintenanceMiddleware = require('./middleware/maintenance.middleware');
@@ -54,7 +55,10 @@ app.use(
 
 // Fallback resolver: if legacy requests omit the subfolder, search asynchronously across subfolders
 app.use('/uploads/:fileName', async (req, res, next) => {
-  const fileName = req.params.fileName;
+  const fileName = path.basename(String(req.params.fileName || ''));
+  if (!fileName || fileName === '.' || fileName === '..') {
+    return next();
+  }
   for (const dir of uploadSubdirs) {
     const candidate = path.join(uploadsDir, dir, fileName);
     try {
@@ -118,6 +122,9 @@ app.use('/api/v1', apiLimiter);
 
 // API Routes
 app.use('/api/v1', routes);
+
+// Public Legal & Play Store Account Deletion Pages (/privacy-policy, /terms, /support, /delete-account)
+app.use('/', publicRoutes);
 
 // Global Error Handler
 app.use(errorHandler);

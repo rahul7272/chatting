@@ -9,10 +9,56 @@ const { findAccountById } = require('../utils/userLocator');
 const { successResponse, errorResponse } = require('../utils/response');
 const statusCodes = require('../constants/statusCodes');
 const { ROLES } = require('../constants/roles');
-const { broadcast } = require('../config/socket');
+const { broadcast, broadcastToUsers } = require('../config/socket');
 const socketEvents = require('../constants/socketEvents');
 const chatService = require('../services/chat.service');
 const fcmService = require('../services/fcm.service');
+
+const VALID_GROUP_STATUSES = ['Active', 'Draft', 'Paused', 'Inactive', 'Archived'];
+const HIDDEN_FROM_MOBILE_STATUSES = ['Draft', 'Inactive', 'Archived'];
+const VISIBLE_MOBILE_STATUSES = ['Active', 'Paused'];
+
+const normalizeRequestedGroupStatus = (raw) => {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  return VALID_GROUP_STATUSES.find((s) => s.toLowerCase() === trimmed.toLowerCase()) || null;
+};
+
+const collectGroupMemberUserIds = (group) => {
+  const ids = new Set();
+  const pushId = (val) => {
+    if (!val) return;
+    const str = (typeof val === 'object' ? (val._id || val.id || val) : val).toString();
+    if (str) ids.add(str);
+  };
+  if (group) {
+    pushId(group.teacherId);
+    if (Array.isArray(group.teacherIds)) group.teacherIds.forEach(pushId);
+    if (Array.isArray(group.studentIds)) group.studentIds.forEach(pushId);
+  }
+  return Array.from(ids);
+};
+
+const isGroupMutationAllowedForCaller = (group, req) => {
+  const role = String(req.user?.role || '').toUpperCase();
+  if (role === ROLES.ADMIN || role === ROLES.MANAGER || req.user?.isDevAdmin || req.user?.isApiAdmin) {
+    return { allowed: true };
+  }
+  if (!group) return { allowed: false, message: 'Group not found.' };
+  if (group.status === 'Paused') {
+    return {
+      allowed: false,
+      message: 'This batch is currently paused by administrator. Interactive features are disabled.',
+    };
+  }
+  if (HIDDEN_FROM_MOBILE_STATUSES.includes(group.status) || group.isActive === false) {
+    return {
+      allowed: false,
+      message: 'This batch is currently inactive or unavailable.',
+    };
+  }
+  return { allowed: true };
+};
 
 /**
  * Helper to populate teacher and students with all profile fields from Student and Teacher models
@@ -92,6 +138,14 @@ const listGroups = async (req, res, next) => {
 
     if (!isAllRequested && userRole !== ROLES.ADMIN && userRole !== ROLES.MANAGER && userId) {
       filter.$and = filter.$and || [];
+      // Teachers & Students only see Active and Paused batches (Paused shown read-only; Draft/Inactive/Archived hidden)
+      filter.$and.push({
+        $or: [
+          { status: { $in: VISIBLE_MOBILE_STATUSES } },
+          { status: { $exists: false }, isActive: { $ne: false } },
+        ],
+      });
+
       const isTeacherRole =
         userRole === ROLES.TEACHER ||
         (typeof userRole === 'string' && userRole.toUpperCase() === 'TEACHER');
@@ -291,13 +345,16 @@ const getGroupStats = async (req, res, next) => {
 
     const totalGroups = allGroups.length;
     const activeGroups = allGroups.filter((g) => g.status === 'Active' || (g.isActive && !g.status)).length;
-    const inactiveGroups = allGroups.filter((g) => g.status === 'Inactive' || g.status === 'Archived' || g.status === 'Paused').length;
+    const pausedGroups = allGroups.filter((g) => g.status === 'Paused').length;
     const draftGroups = allGroups.filter((g) => g.status === 'Draft').length;
+    const onlyInactiveGroups = allGroups.filter((g) => g.status === 'Inactive').length;
+    const archivedGroups = allGroups.filter((g) => g.status === 'Archived').length;
+    const inactiveGroups = onlyInactiveGroups + archivedGroups + pausedGroups;
 
     // Estimate classes scheduled for today based on daysOfWeek
     const currentDay = new Date().getDay(); // 0 = Sun, 1 = Mon ...
     const classesToday = allGroups.filter((g) => {
-      if (g.status !== 'Active' && g.isActive !== true) return false;
+      if (g.status !== 'Active' && !(g.isActive === true && !g.status)) return false;
       return g.schedule?.daysOfWeek?.includes(currentDay);
     }).length;
 
@@ -305,11 +362,14 @@ const getGroupStats = async (req, res, next) => {
       stats: {
         totalGroups,
         activeGroups,
-        inactiveGroups,
+        pausedGroups,
         draftGroups,
+        onlyInactiveGroups,
+        archivedGroups,
+        inactiveGroups,
         totalStudentsCount,
         totalTeachersCount,
-        classesToday: classesToday || Math.min(activeGroups, 6),
+        classesToday,
       },
     });
   } catch (err) {
@@ -339,6 +399,15 @@ const createGroup = async (req, res, next) => {
 
     if (!title || !code || !subject) {
       return errorResponse(res, 'Group Title, Batch Code, and Subject are required.', statusCodes.BAD_REQUEST);
+    }
+
+    const normalizedStatus = normalizeRequestedGroupStatus(status);
+    if (!normalizedStatus) {
+      return errorResponse(
+        res,
+        `Invalid status "${status}". Allowed values: ${VALID_GROUP_STATUSES.join(', ')}.`,
+        statusCodes.BAD_REQUEST
+      );
     }
 
     // Check duplicate code
@@ -376,8 +445,8 @@ const createGroup = async (req, res, next) => {
       description: description.trim(),
       avatar: avatarUrl,
       profilePic: avatarUrl,
-      status,
-      isActive: status === 'Active',
+      status: normalizedStatus,
+      isActive: normalizedStatus === 'Active',
       teacherId: initialTeacherId || null,
       teacherIds: rawTeacherIds,
       teacherName: resolvedTeacherName,
@@ -404,6 +473,7 @@ const createGroup = async (req, res, next) => {
         showMembers: chatSettings.showMembers !== undefined ? chatSettings.showMembers : true,
         showMemberCount: chatSettings.showMemberCount !== undefined ? chatSettings.showMemberCount : true,
       },
+      createdBy: req.user?.name || req.user?.email || 'Admin Console',
       activityLogs: [
         {
           action: 'Group Created',
@@ -429,6 +499,12 @@ const createGroup = async (req, res, next) => {
 
     try {
       broadcast(socketEvents.GROUP_UPDATED, populated, null);
+      if (!HIDDEN_FROM_MOBILE_STATUSES.includes(normalizedStatus)) {
+        const memberIds = collectGroupMemberUserIds(populated);
+        if (memberIds.length > 0) {
+          broadcastToUsers(socketEvents.GROUP_UPDATED, populated, memberIds);
+        }
+      }
     } catch (e) {
       console.warn('[Broadcast Error in createGroup]:', e.message);
     }
@@ -449,6 +525,34 @@ const getGroupById = async (req, res, next) => {
     if (!group) {
       return errorResponse(res, 'Group / Batch not found.', statusCodes.NOT_FOUND);
     }
+
+    const userRole = String(req.user?.role || '').toUpperCase();
+    const isAdminOrManager =
+      userRole === ROLES.ADMIN ||
+      userRole === ROLES.MANAGER ||
+      req.user?.isDevAdmin ||
+      req.user?.isApiAdmin;
+
+    if (!isAdminOrManager && HIDDEN_FROM_MOBILE_STATUSES.includes(group.status)) {
+      return errorResponse(res, 'Group / Batch not found or unavailable.', statusCodes.NOT_FOUND);
+    }
+
+    if (!isAdminOrManager) {
+      const isMember = chatService.isUserMemberOfGroup(
+        group,
+        req.user?.userId,
+        userRole,
+        req.user?.name || ''
+      );
+      if (!isMember) {
+        return errorResponse(
+          res,
+          'Access denied: you are not a member of this batch.',
+          statusCodes.FORBIDDEN
+        );
+      }
+    }
+
     return successResponse(res, { group });
   } catch (err) {
     next(err);
@@ -489,9 +593,18 @@ const updateGroup = async (req, res, next) => {
       group.avatar = av;
       group.profilePic = av;
     }
-    if (updates.status) {
-      group.status = updates.status;
-      group.isActive = updates.status === 'Active';
+    const previousStatus = group.status;
+    if (updates.status !== undefined) {
+      const normalizedStatus = normalizeRequestedGroupStatus(updates.status);
+      if (!normalizedStatus) {
+        return errorResponse(
+          res,
+          `Invalid status "${updates.status}". Allowed values: ${VALID_GROUP_STATUSES.join(', ')}.`,
+          statusCodes.BAD_REQUEST
+        );
+      }
+      group.status = normalizedStatus;
+      group.isActive = normalizedStatus === 'Active';
     }
     if (updates.meetUrl !== undefined) group.meetUrl = updates.meetUrl.trim();
     if (updates.schedule) {
@@ -561,10 +674,13 @@ const updateGroup = async (req, res, next) => {
     }
 
     // Log update activity
+    const statusChanged = updates.status !== undefined && group.status !== previousStatus;
     group.activityLogs.unshift({
-      action: 'Group Details Updated',
+      action: statusChanged ? 'Batch Status Updated' : 'Group Details Updated',
       actorName: req.user?.name || 'Admin',
-      details: `Batch configuration and settings updated by Admin.`,
+      details: statusChanged
+        ? `Batch status changed from "${previousStatus}" to "${group.status}".`
+        : `Batch configuration and settings updated by Admin.`,
       timestamp: new Date(),
     });
 
@@ -574,6 +690,10 @@ const updateGroup = async (req, res, next) => {
 
     try {
       broadcast(socketEvents.GROUP_UPDATED, populated, id);
+      const memberIds = collectGroupMemberUserIds(populated);
+      if (memberIds.length > 0) {
+        broadcastToUsers(socketEvents.GROUP_UPDATED, populated, memberIds);
+      }
     } catch (e) {
       console.warn('[Broadcast Error in updateGroup]:', e.message);
     }
@@ -946,6 +1066,11 @@ const addRecording = async (req, res, next) => {
       return errorResponse(res, 'Group not found.', statusCodes.NOT_FOUND);
     }
 
+    const permCheck = isGroupMutationAllowedForCaller(group, req);
+    if (!permCheck.allowed) {
+      return errorResponse(res, permCheck.message, statusCodes.FORBIDDEN);
+    }
+
     group.recordings.unshift({
       title: title.trim(),
       topic: topic ? topic.trim() : '',
@@ -994,6 +1119,11 @@ const deleteRecording = async (req, res, next) => {
       return errorResponse(res, 'Group not found.', statusCodes.NOT_FOUND);
     }
 
+    const permCheck = isGroupMutationAllowedForCaller(group, req);
+    if (!permCheck.allowed) {
+      return errorResponse(res, permCheck.message, statusCodes.FORBIDDEN);
+    }
+
     group.recordings = group.recordings.filter((r) => r._id.toString() !== recordingId);
     await group.save();
 
@@ -1020,6 +1150,11 @@ const logRecordingWatch = async (req, res, next) => {
     const group = await Group.findById(id);
     if (!group) {
       return errorResponse(res, 'Group not found.', statusCodes.NOT_FOUND);
+    }
+
+    const permCheck = isGroupMutationAllowedForCaller(group, req);
+    if (!permCheck.allowed) {
+      return errorResponse(res, permCheck.message, statusCodes.FORBIDDEN);
     }
 
     const recording = group.recordings.id(recordingId);
@@ -1150,6 +1285,11 @@ const addResource = async (req, res, next) => {
       return errorResponse(res, 'Group not found.', statusCodes.NOT_FOUND);
     }
 
+    const permCheck = isGroupMutationAllowedForCaller(group, req);
+    if (!permCheck.allowed) {
+      return errorResponse(res, permCheck.message, statusCodes.FORBIDDEN);
+    }
+
     const resolvedDate = targetDate || dueDate || '';
 
     // Auto-detect extension from fileUrl if available
@@ -1217,6 +1357,11 @@ const deleteResource = async (req, res, next) => {
       return errorResponse(res, 'Group not found.', statusCodes.NOT_FOUND);
     }
 
+    const permCheck = isGroupMutationAllowedForCaller(group, req);
+    if (!permCheck.allowed) {
+      return errorResponse(res, permCheck.message, statusCodes.FORBIDDEN);
+    }
+
     group.resources = group.resources.filter((r) => r._id.toString() !== resourceId);
     await group.save();
 
@@ -1243,6 +1388,11 @@ const updateResource = async (req, res, next) => {
     const group = await Group.findById(id);
     if (!group) {
       return errorResponse(res, 'Group not found.', statusCodes.NOT_FOUND);
+    }
+
+    const permCheck = isGroupMutationAllowedForCaller(group, req);
+    if (!permCheck.allowed) {
+      return errorResponse(res, permCheck.message, statusCodes.FORBIDDEN);
     }
 
     const resource = group.resources.id(resourceId);
@@ -1436,14 +1586,17 @@ const bulkUpdateGroups = async (req, res, next) => {
     }
 
     let update = {};
-    if (action === 'ACTIVATE') {
+    const upperAction = String(action).toUpperCase();
+    if (upperAction === 'ACTIVATE' || upperAction === 'ACTIVE') {
       update = { status: 'Active', isActive: true };
-    } else if (action === 'DEACTIVATE') {
+    } else if (upperAction === 'DEACTIVATE' || upperAction === 'INACTIVE') {
       update = { status: 'Inactive', isActive: false };
-    } else if (action === 'ARCHIVE') {
+    } else if (upperAction === 'DRAFT') {
+      update = { status: 'Draft', isActive: false };
+    } else if (upperAction === 'ARCHIVE') {
       update = { status: 'Archived', isActive: false };
-    } else if (action === 'PAUSE') {
-      update = { status: 'Paused', isActive: true };
+    } else if (upperAction === 'PAUSE') {
+      update = { status: 'Paused', isActive: false };
     } else {
       return errorResponse(res, `Unsupported action: ${action}`, statusCodes.BAD_REQUEST);
     }
@@ -1451,6 +1604,15 @@ const bulkUpdateGroups = async (req, res, next) => {
     const result = await Group.updateMany({ _id: { $in: groupIds } }, { $set: update });
     try {
       broadcast(socketEvents.GROUP_UPDATED, { bulk: true, groupIds, update }, null);
+      const affectedGroups = await Group.find({ _id: { $in: groupIds } })
+        .select('teacherId teacherIds studentIds')
+        .lean();
+      const memberIds = Array.from(
+        new Set(affectedGroups.flatMap((g) => collectGroupMemberUserIds(g)))
+      );
+      if (memberIds.length > 0) {
+        broadcastToUsers(socketEvents.GROUP_UPDATED, { bulk: true, groupIds, update }, memberIds);
+      }
     } catch (e) {}
     return successResponse(res, { modifiedCount: result.modifiedCount }, `Bulk action "${action}" completed for ${result.modifiedCount} groups.`);
   } catch (err) {
@@ -1492,6 +1654,7 @@ const getGroupSchedules = async (req, res, next) => {
     }
 
     const query = {
+      status: { $nin: ['Draft', 'Paused', 'Inactive', 'Archived'] },
       $or: [{ status: 'Active' }, { isActive: true }],
     };
 
@@ -1727,6 +1890,125 @@ const getGroupSchedules = async (req, res, next) => {
 };
 
 /**
+ * Get authenticated Teacher's or Student's Today & Upcoming Class Schedules
+ * Scoped automatically to caller's assigned/enrolled batches.
+ */
+const getMyClassSchedules = async (req, res, next) => {
+  try {
+    const { days = 7, date, timezone = 'Asia/Kolkata', teacherId, studentId } = req.query;
+    const userRole = String(req.user?.role || '').toUpperCase();
+    const userId = req.user?.userId ? String(req.user.userId) : '';
+    const isAdminOrManager = userRole === ROLES.ADMIN || userRole === ROLES.MANAGER;
+    const isTeacherRole = userRole === ROLES.TEACHER;
+
+    const filter = {
+      status: { $nin: ['Draft', 'Paused', 'Inactive', 'Archived'] },
+      $or: [{ status: 'Active' }, { isActive: true }],
+    };
+    const andConditions = [];
+
+    if (!isAdminOrManager && userId) {
+      if (isTeacherRole) {
+        const teacherDoc = await Teacher.findById(userId).lean().catch(() => null);
+        const teacherConditions = [{ teacherId: userId }, { teacherIds: userId }];
+        if (teacherDoc && teacherDoc.name && teacherDoc.name.trim()) {
+          const escaped = teacherDoc.name.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          teacherConditions.push({ teacherName: new RegExp(`^${escaped}$`, 'i') });
+        }
+        andConditions.push({ $or: teacherConditions });
+      } else {
+        andConditions.push({
+          $or: [
+            { studentIds: userId },
+            { members: userId },
+            { 'members._id': userId },
+            { 'members.id': userId },
+          ],
+        });
+      }
+    } else if (isAdminOrManager) {
+      if (teacherId) {
+        andConditions.push({ $or: [{ teacherId }, { teacherIds: teacherId }] });
+      }
+      if (studentId) {
+        andConditions.push({ $or: [{ studentIds: studentId }, { members: studentId }] });
+      }
+    }
+
+    if (andConditions.length > 0) {
+      filter.$and = andConditions;
+    }
+
+    const groups = await populateTeachersOnly(
+      Group.find(filter).select(
+        '-recordings -resources -announcements -activityLogs -teacherHistory'
+      )
+    ).lean();
+
+    const { getZonedDateParts, parseDateKey, resolveValidTimeZone } = require('../utils/classScheduleTime');
+    const { buildMyScheduleOverview } = require('../utils/myScheduleBuilder');
+
+    const now = new Date();
+    const resolvedTz = resolveValidTimeZone(timezone || 'Asia/Kolkata');
+    const parsedRef = date ? parseDateKey(String(date)) : null;
+    const todayDateKey = parsedRef ? parsedRef.dateKey : getZonedDateParts(now, resolvedTz).dateKey;
+
+    let attendanceRecords = [];
+    let sessionTopics = [];
+
+    if (groups.length > 0) {
+      const groupIdCandidates = [];
+      for (const g of groups) {
+        if (!g._id) continue;
+        groupIdCandidates.push(g._id, String(g._id));
+      }
+
+      const Attendance = require('../models/Attendance');
+      const ClassSessionTopic = require('../models/ClassSessionTopic');
+
+      const startOfDay = new Date(`${todayDateKey}T00:00:00.000Z`);
+      const endOfDay = new Date(`${todayDateKey}T23:59:59.999Z`);
+
+      const [attRows, topicRows] = await Promise.all([
+        Attendance.find({
+          groupId: { $in: groupIdCandidates },
+          classDate: { $gte: startOfDay, $lte: endOfDay },
+        })
+          .select('groupId studentId status topic')
+          .lean()
+          .catch(() => []),
+        ClassSessionTopic.find({
+          groupId: { $in: groupIdCandidates },
+          classDateKey: todayDateKey,
+        })
+          .select('groupId topic classDateKey')
+          .lean()
+          .catch(() => []),
+      ]);
+
+      attendanceRecords = attRows;
+      sessionTopics = topicRows;
+    }
+
+    const payload = buildMyScheduleOverview({
+      groups,
+      now,
+      days,
+      timeZone: resolvedTz,
+      referenceDateKey: parsedRef ? parsedRef.dateKey : null,
+      attendanceRecords,
+      sessionTopics,
+      userId: isAdminOrManager && studentId ? String(studentId) : userId,
+      role: userRole || 'STUDENT',
+    });
+
+    return successResponse(res, payload, 'Class schedules retrieved successfully.');
+  } catch (err) {
+    next(err);
+  }
+};
+
+/**
  * Update class schedule configuration for a batch
  */
 const updateGroupSchedule = async (req, res, next) => {
@@ -1776,6 +2058,7 @@ module.exports = {
   deleteOrArchiveGroup,
   bulkUpdateGroups,
   getGroupSchedules,
+  getMyClassSchedules,
   updateGroupSchedule,
 };
 

@@ -109,6 +109,25 @@ const collectGroupTeacherIds = (group) => {
   return Array.from(ids);
 };
 
+const DAY_SHORT_NAMES = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+
+const formatGroupScheduleDays = (g) => {
+  if (!g?.schedule) return '';
+  if (Array.isArray(g.schedule.dayNames) && g.schedule.dayNames.length > 0) {
+    return g.schedule.dayNames
+      .map((d) => String(d || '').trim().slice(0, 3))
+      .filter(Boolean)
+      .join(', ');
+  }
+  if (Array.isArray(g.schedule.daysOfWeek) && g.schedule.daysOfWeek.length > 0) {
+    return g.schedule.daysOfWeek
+      .map((n) => DAY_SHORT_NAMES[Number(n)])
+      .filter(Boolean)
+      .join(', ');
+  }
+  return '';
+};
+
 const formatGroupScheduleTime = (g) => {
   if (!g) return '';
   if (g.schedule?.hasTime && g.schedule?.timeStr) return g.schedule.timeStr;
@@ -185,11 +204,6 @@ const getTeacherReports = async (req, res, next) => {
 
     const range = resolveDateRange({ period, date, month, startDate, endDate });
 
-    const teacherQuery = {};
-    if (filterTeacherId && filterTeacherId !== 'ALL') {
-      teacherQuery._id = filterTeacherId;
-    }
-
     const groupQuery = {};
     if (filterGroupId && filterGroupId !== 'ALL') {
       groupQuery._id = filterGroupId;
@@ -204,7 +218,7 @@ const getTeacherReports = async (req, res, next) => {
     }
 
     const [
-      teachers,
+      allTeachersDocs,
       groups,
       students,
       attendances,
@@ -213,12 +227,12 @@ const getTeacherReports = async (req, res, next) => {
       allRawRatings,
       noteMessages,
     ] = await Promise.all([
-      Teacher.find(teacherQuery)
+      Teacher.find({})
         .select('name email phoneNumber avatarUrl instruments status isActive averageRating totalRatings experienceYears')
         .sort({ name: 1 })
         .lean(),
       Group.find(groupQuery)
-        .select('title code subject level teacherId teacherIds teacherName studentIds resources status isActive schedule scheduleTime')
+        .select('title code subject level avatar profilePic teacherId teacherIds teacherName studentIds resources status isActive schedule scheduleTime')
         .lean(),
       Student.find({})
         .select('name phoneNumber email status isActive teacherName teachers batchName updatedAt createdAt')
@@ -262,7 +276,12 @@ const getTeacherReports = async (req, res, next) => {
         .catch(() => []),
     ]);
 
-    const teacherById = new Map(teachers.map((t) => [t._id.toString(), t]));
+    const teachers =
+      filterTeacherId && filterTeacherId !== 'ALL'
+        ? allTeachersDocs.filter((t) => t._id.toString() === String(filterTeacherId))
+        : allTeachersDocs;
+
+    const teacherById = new Map(allTeachersDocs.map((t) => [t._id.toString(), t]));
     const groupById = new Map(groups.map((g) => [g._id.toString(), g]));
     const studentById = new Map(students.map((s) => [s._id.toString(), s]));
 
@@ -277,10 +296,19 @@ const getTeacherReports = async (req, res, next) => {
     );
     const periodRatingsList = serializedRatings.filter((r) => r.inSelectedPeriod);
 
-    // Index groups per teacherId
+    // Index groups per teacherId (with legacy teacherName fallback when teacherId/teacherIds are unset)
+    const teacherIdByNameLower = new Map(
+      teachers
+        .filter((t) => t.name)
+        .map((t) => [String(t.name).trim().toLowerCase(), t._id.toString()])
+    );
     const groupsByTeacher = new Map();
     for (const g of groups) {
       const tIds = collectGroupTeacherIds(g);
+      if (tIds.length === 0 && g.teacherName) {
+        const matchedTid = teacherIdByNameLower.get(String(g.teacherName).trim().toLowerCase());
+        if (matchedTid) tIds.push(matchedTid);
+      }
       for (const tid of tIds) {
         if (!groupsByTeacher.has(tid)) groupsByTeacher.set(tid, []);
         groupsByTeacher.get(tid).push(g);
@@ -434,12 +462,22 @@ const getTeacherReports = async (req, res, next) => {
       for (const g of assignedGroups) {
         const gId = g._id.toString();
         const bStat = ensureBatchStat(gId);
+        const leadTid = (g.teacherId?._id || g.teacherId || '').toString();
+        const isLeadForGroup = !leadTid || leadTid === tid;
+        const otherTeacherNames = collectGroupTeacherIds(g)
+          .filter((id) => id !== tid)
+          .map((id) => (teacherById.get(id)?.name || '').trim().toLowerCase())
+          .filter(Boolean);
+
         if (Array.isArray(g.resources)) {
           for (const resItem of g.resources) {
             const created = resItem.createdAt ? new Date(resItem.createdAt) : null;
             if (!created || created < range.startAt || created > range.endAt) continue;
             const addedBy = String(resItem.addedBy || '').trim().toLowerCase();
-            if (!addedBy || addedBy === tNameLower || addedBy.includes(tNameLower) || assignedGroups.length > 0) {
+            const matchedSelf = Boolean(tNameLower && (addedBy === tNameLower || addedBy.includes(tNameLower)));
+            const matchedOther = !matchedSelf && otherTeacherNames.some((n) => addedBy === n || addedBy.includes(n));
+            const isGenericAdmin = !addedBy || addedBy === 'instructor / admin' || addedBy === 'admin';
+            if (matchedSelf || (!matchedOther && isGenericAdmin && isLeadForGroup)) {
               resourceNotesCount += 1;
               bStat.resourceNotesCount += 1;
               const dk = toIsoDateKey(created);
@@ -569,6 +607,20 @@ const getTeacherReports = async (req, res, next) => {
         const bAverageRating =
           bPeriodRateStats.count > 0 ? bPeriodRateStats.average : bAllTimeRateStats.average;
 
+        const leadTid = (gDoc?.teacherId?._id || gDoc?.teacherId || '').toString();
+        const otherTeachers = gDoc
+          ? collectGroupTeacherIds(gDoc)
+              .filter((id) => id !== tid)
+              .map((id) => {
+                const otherDoc = teacherById.get(id);
+                return {
+                  id,
+                  name: otherDoc?.name || 'Teacher',
+                  role: leadTid === id ? 'Lead Teacher' : 'Co-Teacher',
+                };
+              })
+          : [];
+
         return {
           groupId: b.groupId,
           teacherId: tid,
@@ -577,8 +629,12 @@ const getTeacherReports = async (req, res, next) => {
           code: b.code,
           subject: b.subject,
           level: b.level,
+          avatar: gDoc?.avatar || gDoc?.profilePic || '',
+          status: gDoc?.status || (gDoc?.isActive === false ? 'Inactive' : 'Active'),
+          scheduleDays: formatGroupScheduleDays(gDoc),
           scheduleTime: b.scheduleTime,
           role: b.role,
+          otherTeachers,
           conductedClasses: b.conductedKeys.size,
           cancelledClasses: b.cancelledClasses,
           rescheduledClasses: b.rescheduledClasses,
@@ -615,6 +671,15 @@ const getTeacherReports = async (req, res, next) => {
           ratings: batchPeriodRatings,
           allRatings: batchAllRatings,
         };
+      });
+
+      // Keep Lead Teacher batches first, then Active batches, then alphabetical by title
+      enrichedBatches.sort((a, b) => {
+        const roleDiff = (a.role === 'Lead Teacher' ? 0 : 1) - (b.role === 'Lead Teacher' ? 0 : 1);
+        if (roleDiff !== 0) return roleDiff;
+        const activeDiff = (a.status === 'Active' ? 0 : 1) - (b.status === 'Active' ? 0 : 1);
+        if (activeDiff !== 0) return activeDiff;
+        return String(a.title || '').localeCompare(String(b.title || ''));
       });
 
       return {
@@ -689,15 +754,31 @@ const getTeacherReports = async (req, res, next) => {
       };
     });
 
-    const batchReports = teacherRows.flatMap((t) => t.batches || []);
+    const visibleTeacherRows =
+      filterGroupId && filterGroupId !== 'ALL' && (!filterTeacherId || filterTeacherId === 'ALL')
+        ? teacherRows.filter((t) => (t.batches || []).length > 0 || t.conductedClasses > 0)
+        : teacherRows;
+
+    // Sort teachers handling multiple groups and active sessions to the top, then alphabetically
+    visibleTeacherRows.sort((a, b) => {
+      const batchDiff = (b.batches?.length || 0) - (a.batches?.length || 0);
+      if (batchDiff !== 0) return batchDiff;
+      const condDiff = (b.conductedClasses || 0) - (a.conductedClasses || 0);
+      if (condDiff !== 0) return condDiff;
+      return String(a.name || '').localeCompare(String(b.name || ''));
+    });
+
+    const batchReports = visibleTeacherRows.flatMap((t) => t.batches || []);
+    const uniqueGroupIds = new Set(batchReports.map((b) => b.groupId).filter(Boolean));
     const overallSummaryPeriodRate = buildRatingStats(periodRatingsList);
     const overallSummaryAllRate = buildRatingStats(serializedRatings);
 
     // Aggregate Academy Summary
-    const summary = teacherRows.reduce(
+    const summary = visibleTeacherRows.reduce(
       (acc, r) => {
         acc.totalTeachers += 1;
-        acc.totalBatchesCount += (r.batches || []).length;
+        acc.teacherBatchAssignmentsCount += (r.batches || []).length;
+        if ((r.batches || []).length > 1) acc.multiGroupTeachersCount += 1;
         acc.conductedClasses += r.conductedClasses;
         acc.cancelledClasses += r.cancelledClasses;
         acc.lateJoinCount += r.lateJoinCount;
@@ -714,7 +795,10 @@ const getTeacherReports = async (req, res, next) => {
       },
       {
         totalTeachers: 0,
-        totalBatchesCount: 0,
+        totalBatchesCount: uniqueGroupIds.size,
+        uniqueBatchesCount: uniqueGroupIds.size,
+        teacherBatchAssignmentsCount: 0,
+        multiGroupTeachersCount: 0,
         conductedClasses: 0,
         cancelledClasses: 0,
         lateJoinCount: 0,
@@ -750,7 +834,7 @@ const getTeacherReports = async (req, res, next) => {
     return successResponse(res, {
       range,
       summary,
-      teachers: teacherRows,
+      teachers: visibleTeacherRows,
       batchReports,
       studentRatings: serializedRatings,
     });

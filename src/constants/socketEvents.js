@@ -40,4 +40,6 @@ module.exports = {
   SCHEDULED_MESSAGES_UPDATED: 'scheduled_messages_updated',
   SCHEDULED_MESSAGE_SENT: 'scheduled_message_sent',
   ATTENDANCE_UPDATED: 'attendance_updated',
+  TEACHER_ATTENDANCE_UPDATED: 'teacher_attendance_updated',
+  ATTENDANCE_SETTINGS_UPDATED: 'attendance_settings_updated',
 };

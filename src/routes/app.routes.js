@@ -24,7 +24,7 @@ router.get('/version', (req, res) => {
       forceUpdate: isOutdated,
       storeUrl:
         process.env.APP_STORE_URL ||
-        'https://play.google.com/store/apps/details?id=com.gurukul.chatting',
+        'https://play.google.com/store/apps/details?id=com.saptaswaracademy.app',
       releaseNotes: [
         'Critical backend security and session token protocols.',
         'Real-time classroom Google Meet integration & waiting queue.',

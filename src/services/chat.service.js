@@ -13,6 +13,27 @@ const logger = require('../utils/logger');
 
 class ChatService {
   /**
+   * Ensures a batch's lifecycle status & settings permit interactive chat actions.
+   * Admin/Manager roles retain override access; Teachers & Students are blocked
+   * whenever a batch is Paused (read-only), Draft, Inactive, or Archived.
+   */
+  assertGroupAllowsInteraction(group, role = 'STUDENT') {
+    const upperRole = (role || 'STUDENT').toUpperCase();
+    const isSuperAdmin = ['ADMIN', 'MANAGER'].includes(upperRole);
+    if (isSuperAdmin) return;
+    if (!group) {
+      throw new Error('Batch group not found.');
+    }
+    const status = String(group.status || '').trim();
+    if (status === 'Paused') {
+      throw new Error('Batch is currently paused by administrator. Chat and interactive features are disabled.');
+    }
+    if (['Draft', 'Inactive', 'Archived'].includes(status) || (group.isActive === false && status !== 'Active')) {
+      throw new Error('This batch is currently inactive or unavailable for messaging.');
+    }
+  }
+
+  /**
    * Checks whether an authenticated user belongs to a group/batch.
    * Admin & Manager roles always pass.
    */
@@ -566,14 +587,14 @@ class ChatService {
       throw new Error('Batch group not found.');
     }
 
-    // Permission checks: When administrator disables chat, only system ADMIN or MANAGER can post.
-    // Teachers and Students in the mobile app are strictly restricted.
+    // Permission checks: Enforce batch status (Paused/Draft/Inactive) + chatSettings.
     const isSuperAdmin = ['ADMIN', 'MANAGER'].includes(senderRole);
     if (!isSuperAdmin && !senderContext.skipMembershipCheck) {
       if (!this.isUserMemberOfGroup(group, senderId, senderRole, senderName || resolvedUser?.name)) {
         throw new Error('You are no longer a member of this batch.');
       }
     }
+    this.assertGroupAllowsInteraction(group, senderRole);
     if (group.chatSettings && group.chatSettings.chatEnabled === false && !isSuperAdmin) {
       throw new Error('Messaging is currently disabled by administrator for this batch.');
     }
@@ -806,6 +827,9 @@ class ChatService {
       throw new Error('Poll message not found.');
     }
 
+    const group = await Group.findById(message.groupId).select('status isActive chatSettings').lean();
+    this.assertGroupAllowsInteraction(group, voterData.role || 'STUDENT');
+
     if (message.pollData.closed) {
       throw new Error('This poll has been closed.');
     }
@@ -905,6 +929,7 @@ class ChatService {
     }
 
     const group = await Group.findById(message.groupId);
+    this.assertGroupAllowsInteraction(group, userData.role || 'STUDENT');
     const isSender = message.senderId && message.senderId.toString() === userData.userId?.toString();
     const isAdmin = ['ADMIN', 'MANAGER'].includes(userData.role);
     const isTeacherOfGroup = group && (
@@ -1170,6 +1195,7 @@ class ChatService {
     }
 
     const group = await Group.findById(message.groupId);
+    this.assertGroupAllowsInteraction(group, userData.role || 'STUDENT');
     const isSender = message.senderId && message.senderId.toString() === userData.userId?.toString();
     const isAdmin = ['ADMIN', 'MANAGER'].includes(userData.role);
     const isTeacherOfGroup = group && (
@@ -1220,6 +1246,7 @@ class ChatService {
     );
 
     if (forEveryone) {
+      this.assertGroupAllowsInteraction(group, userData.role || 'STUDENT');
       if (!isSender && !isAdmin && !isTeacherOfGroup) {
         throw new Error('You do not have permission to delete this message for everyone.');
       }
@@ -1322,6 +1349,8 @@ class ChatService {
     if (!userId) {
       throw new Error('Authenticated user ID is required to toggle reaction.');
     }
+    const group = await Group.findById(message.groupId).select('status isActive').lean();
+    this.assertGroupAllowsInteraction(group, userData.role || 'STUDENT');
     const userName = userData.name || userData.userName || 'Member';
 
     if (!Array.isArray(message.reactions)) {
@@ -1359,6 +1388,7 @@ class ChatService {
     }
 
     const group = await Group.findById(message.groupId);
+    this.assertGroupAllowsInteraction(group, userData.role || 'STUDENT');
     const isSender = message.senderId && message.senderId.toString() === userData.userId?.toString();
     const isAdmin = ['ADMIN', 'MANAGER'].includes(userData.role);
     const isTeacherOfGroup = group && (
@@ -1501,8 +1531,10 @@ class ChatService {
         $or: [
           { studentIds: userId },
           { teacherId: userId },
+          { teacherIds: userId },
           { members: userId },
         ],
+        status: { $nin: ['Draft', 'Inactive', 'Archived'] },
       }).select('_id');
       const gIds = groups.map((g) => g._id);
       filter.groupId = { $in: gIds };
@@ -1552,15 +1584,18 @@ class ChatService {
 
     for (const gid of targetGroupIds) {
       try {
-        const targetGroup = await Group.findById(gid).select('chatSettings title name');
+        const targetGroup = await Group.findById(gid).select('chatSettings status isActive title name');
         if (!targetGroup) {
           logger.warn(`[Forward] Target group ${gid} not found.`);
           continue;
         }
 
-        // Strict Check: Block forwarding if group messaging is disabled by administrator
-        if (targetGroup.chatSettings && targetGroup.chatSettings.chatEnabled === false && !isSuperAdmin) {
-          logger.warn(`[Forward Blocked]: Cannot forward to restricted group ${gid} (${targetGroup.name || targetGroup.title}). chatEnabled is false.`);
+        // Strict Check: Block forwarding if batch is Paused/Draft/Inactive or messaging is disabled by administrator
+        const isInactiveOrPaused =
+          ['Paused', 'Draft', 'Inactive', 'Archived'].includes(targetGroup.status) ||
+          (targetGroup.isActive === false && targetGroup.status !== 'Active');
+        if (!isSuperAdmin && (isInactiveOrPaused || (targetGroup.chatSettings && targetGroup.chatSettings.chatEnabled === false))) {
+          logger.warn(`[Forward Blocked]: Cannot forward to restricted/paused group ${gid} (${targetGroup.name || targetGroup.title}).`);
           blockedRestrictedGroups.push(targetGroup.name || targetGroup.title || gid);
           continue;
         }
@@ -1687,6 +1722,7 @@ class ChatService {
     }
 
     const senderRole = (messageData.role || senderContext.role || 'STUDENT').toUpperCase();
+    this.assertGroupAllowsInteraction(group, senderRole);
     const isPrivileged = ['ADMIN', 'MANAGER', 'TEACHER'].includes(senderRole);
     if (group.chatSettings && group.chatSettings.chatEnabled === false && !isPrivileged) {
       throw new Error('Messaging is currently disabled by administrator for this batch.');

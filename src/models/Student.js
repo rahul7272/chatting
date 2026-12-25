@@ -136,9 +136,10 @@ const StudentSchema = new mongoose.Schema(
       enum: ['Beginner', 'Intermediate', 'Advance', 'Master'],
       default: 'Beginner',
     },
-    // Class Credit Balance
+    // Class Credit Balance (never negative)
     enrolledCreditBalance: {
       type: Number,
+      min: [0, 'Credit balance cannot be negative'],
       default: 0,
     },
     // Parent / Guardian Name
@@ -237,5 +238,9 @@ StudentSchema.pre('save', function (next) {
   }
   next();
 });
+
+StudentSchema.index({ createdAt: -1 });
+StudentSchema.index({ admissionDate: -1 });
+StudentSchema.index({ status: 1, isActive: 1 });
 
 module.exports = mongoose.model('Student', StudentSchema);

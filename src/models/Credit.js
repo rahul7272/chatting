@@ -14,6 +14,7 @@ const CreditSchema = new mongoose.Schema(
     },
     resultingBalance: {
       type: Number,
+      min: [0, 'Resulting credit balance cannot be negative'],
       required: true,
     },
     reason: {
@@ -33,6 +34,17 @@ const CreditSchema = new mongoose.Schema(
     referenceId: {
       type: mongoose.Schema.Types.ObjectId,
       default: null,
+    },
+    invoiceId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Invoice',
+      default: null,
+      index: true,
+    },
+    invoiceNo: {
+      type: String,
+      default: '',
+      trim: true,
     },
     adjustedBy: {
       type: mongoose.Schema.Types.ObjectId,

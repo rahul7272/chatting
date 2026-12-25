@@ -10,10 +10,8 @@ const { ROLES } = require('../constants/roles');
 const LOOPBACK_ADDRESSES = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
 
 const isLoopbackRequest = (req) => {
-  const candidates = [req.ip, req.socket?.remoteAddress, req.connection?.remoteAddress]
-    .filter(Boolean)
-    .map((addr) => String(addr).trim());
-  return candidates.some((addr) => LOOPBACK_ADDRESSES.has(addr));
+  const remote = String(req.socket?.remoteAddress || req.connection?.remoteAddress || '').trim();
+  return LOOPBACK_ADDRESSES.has(remote);
 };
 
 const timingSafeStringEqual = (a, b) => {

@@ -13,6 +13,8 @@ let activeServiceAccountProjectId = null;
 let activeClientProjectId = null;
 let activeWebClientId = '';
 let activeRegisteredSha1s = [];
+let activeConfigUpdatedAtMs = 0;
+let lastRefreshCheckAtMs = 0;
 let configSource = 'unconfigured'; // 'mongodb' | 'env' | 'file' | 'unconfigured'
 
 const GOOGLE_JWKS_URL = 'https://www.googleapis.com/oauth2/v3/certs';
@@ -214,7 +216,7 @@ const _extractWebClientId = (primary, clients = []) => {
   ).trim();
 };
 
-const _extractClientFromGoogleServices = (gsObj, preferredPackage = 'com.example.chatting') => {
+const _extractClientFromGoogleServices = (gsObj, preferredPackage = 'com.saptaswaracademy.app') => {
   if (!gsObj || typeof gsObj !== 'object') return null;
   const pi = gsObj.project_info || {};
   const clients = Array.isArray(gsObj.client) ? gsObj.client : [];
@@ -222,6 +224,7 @@ const _extractClientFromGoogleServices = (gsObj, preferredPackage = 'com.example
     (preferredPackage
       ? clients.find((c) => c?.client_info?.android_client_info?.package_name === preferredPackage)
       : null) ||
+    clients.find((c) => c?.client_info?.android_client_info?.package_name === 'com.saptaswaracademy.app') ||
     clients.find((c) => c?.client_info?.android_client_info?.package_name === 'com.example.chatting') ||
     clients[0];
 
@@ -424,6 +427,7 @@ const reloadFirebaseFromConfig = async (dbDoc) => {
   const clientBucket = (dbDoc?.clientConfig?.storageBucket || '').trim();
   activeWebClientId = (dbDoc?.clientConfig?.webClientId || '').trim();
   activeRegisteredSha1s = _normalizeSha1HexList(dbDoc?.clientConfig?.android?.registeredSha1s);
+  activeConfigUpdatedAtMs = dbDoc?.updatedAt ? new Date(dbDoc.updatedAt).getTime() || Date.now() : Date.now();
   const normalizedSa = _normalizeServiceAccount(dbDoc?.serviceAccount, clientProj);
 
   if (normalizedSa || clientProj) {
@@ -680,9 +684,29 @@ const verifyFirebaseIdToken = async (idToken) => {
   return await admin.auth().verifyIdToken(cleanToken);
 };
 
+const _refreshConfigFromDbIfStale = async () => {
+  if (mongoose.connection.readyState !== 1) return false;
+  const now = Date.now();
+  if (now - lastRefreshCheckAtMs < 5000) return false;
+  lastRefreshCheckAtMs = now;
+  try {
+    const FirebaseConfig = require('../models/FirebaseConfig');
+    const meta = await FirebaseConfig.findOne({ key: 'global' }).select('updatedAt clientConfig.projectId').lean();
+    if (!meta) return false;
+    const dbUpdatedMs = meta.updatedAt ? new Date(meta.updatedAt).getTime() : 0;
+    const dbProj = (meta.clientConfig?.projectId || '').trim();
+    if ((dbUpdatedMs && dbUpdatedMs !== activeConfigUpdatedAtMs) || (dbProj && dbProj !== activeClientProjectId)) {
+      await loadFirebaseConfigFromDb({ seedIfEmpty: false });
+      return true;
+    }
+  } catch (_) {}
+  return false;
+};
+
 /**
  * Verifies either a Firebase Auth ID token (default) or a direct Google OAuth ID token
  * (`iss = accounts.google.com`) issued for the configured Web Client ID.
+ * Auto-reloads MongoDB FirebaseConfig once if an out-of-band DB update changed projectId/webClientId.
  */
 const verifyGoogleOrFirebaseToken = async (idToken, options = {}) => {
   if (!idToken || typeof idToken !== 'string' || !idToken.trim()) {
@@ -692,13 +716,24 @@ const verifyGoogleOrFirebaseToken = async (idToken, options = {}) => {
   const unverified = jwt.decode(cleanToken, { complete: true });
   const issuer = unverified?.payload?.iss;
 
-  if (issuer === 'https://accounts.google.com' || issuer === 'accounts.google.com') {
-    const verified = await _verifyGoogleOAuthIdToken(cleanToken, options);
-    return { ...verified, tokenSource: 'google_oauth' };
-  }
+  const attemptVerify = async () => {
+    if (issuer === 'https://accounts.google.com' || issuer === 'accounts.google.com') {
+      const verified = await _verifyGoogleOAuthIdToken(cleanToken, options);
+      return { ...verified, tokenSource: 'google_oauth' };
+    }
+    const decoded = await verifyFirebaseIdToken(cleanToken);
+    return { ...decoded, tokenSource: 'firebase' };
+  };
 
-  const decoded = await verifyFirebaseIdToken(cleanToken);
-  return { ...decoded, tokenSource: 'firebase' };
+  try {
+    return await attemptVerify();
+  } catch (firstErr) {
+    const reloaded = await _refreshConfigFromDbIfStale();
+    if (reloaded) {
+      return await attemptVerify();
+    }
+    throw firstErr;
+  }
 };
 
 const isFirebaseServiceAccountConfigured = () => {

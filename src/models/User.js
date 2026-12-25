@@ -109,9 +109,10 @@ const UserSchema = new mongoose.Schema(
       type: Date,
       default: Date.now,
     },
-    // Live Class Credit Balance
+    // Live Class Credit Balance (never negative)
     enrolledCreditBalance: {
       type: Number,
+      min: [0, 'Credit balance cannot be negative'],
       default: 0,
     },
     // Relevant for teachers

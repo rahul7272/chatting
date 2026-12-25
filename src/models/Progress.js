@@ -37,4 +37,7 @@ const ProgressSchema = new mongoose.Schema(
   }
 );
 
+ProgressSchema.index({ studentId: 1, groupId: 1 });
+ProgressSchema.index({ overallPercentage: 1 });
+
 module.exports = mongoose.model('Progress', ProgressSchema);

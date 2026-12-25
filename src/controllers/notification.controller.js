@@ -673,7 +673,8 @@ const triggerClassAlerts = async (req, res, next) => {
 
       if (!meetsToday && !ignoreDayCheck) continue;
 
-      const diffMinutes = classMinutes !== null ? classMinutes - zonedNow.totalMinutes : 15;
+      let diffMinutes = classMinutes !== null ? classMinutes - zonedNow.totalMinutes : 15;
+      if (diffMinutes < -720) diffMinutes += 1440;
       const t15Allowed = settings.t15CallAlertEnabled !== false && batchAlertSettings.t15Enabled !== false;
       const t0Allowed = settings.classStartCallAlertEnabled !== false && batchAlertSettings.onStartEnabled !== false;
       const t5Allowed = settings.legacyT5AlertEnabled === true && batchAlertSettings.t5Enabled === true;
@@ -1349,8 +1350,12 @@ const getUpcomingNotifications = async (req, res, next) => {
 const registerDeviceToken = async (req, res, next) => {
   try {
     const { token, role } = req.body;
-    const userId = req.user?.userId || req.body.userId;
+    const isAdminBridge = Boolean(req.user?.isDevAdmin || req.user?.isApiAdmin);
+    const userId = isAdminBridge ? (req.body.userId || req.user?.userId) : req.user?.userId;
 
+    if (!userId) {
+      return errorResponse(res, 'Authentication required.', statusCodes.UNAUTHORIZED);
+    }
     if (!token) {
       return errorResponse(res, 'FCM device token is required.', statusCodes.BAD_REQUEST);
     }

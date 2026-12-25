@@ -34,7 +34,7 @@ const ScheduledMessageSchema = new mongoose.Schema(
     },
     type: {
       type: String,
-      enum: ['TEXT', 'IMAGE', 'FILE', 'DOCUMENT', 'VOICE', 'AUDIO', 'LOCATION', 'POLL'],
+      enum: ['TEXT', 'IMAGE', 'VIDEO', 'FILE', 'DOCUMENT', 'VOICE', 'AUDIO', 'LOCATION', 'POLL'],
       default: 'TEXT',
     },
     attachments: [
@@ -66,7 +66,7 @@ const ScheduledMessageSchema = new mongoose.Schema(
     },
     status: {
       type: String,
-      enum: ['PENDING', 'SENT', 'FAILED', 'CANCELLED'],
+      enum: ['PENDING', 'DISPATCHING', 'SENT', 'FAILED', 'CANCELLED'],
       default: 'PENDING',
       index: true,
     },

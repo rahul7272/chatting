@@ -6,6 +6,7 @@ const mongoose = require('mongoose');
 const { loadFirebaseConfigFromDb, initFirebase } = require('./config/firebase');
 const { initSocket } = require('./config/socket');
 const { setupSockets } = require('./sockets/socketHandler');
+const { sanitizeNegativeCreditsInDatabase } = require('./utils/creditHelpers');
 
 const server = http.createServer(app);
 
@@ -23,6 +24,21 @@ mongoose.connection.on('connected', () => {
 // Start server after connecting MongoDB and loading DB-stored Firebase config
 const startServer = async () => {
   await connectDB();
+  try {
+    if (mongoose.connection?.db) {
+      const creditCleanup = await sanitizeNegativeCreditsInDatabase(mongoose.connection.db);
+      const totalFixed =
+        creditCleanup.studentsFixed +
+        creditCleanup.usersFixed +
+        creditCleanup.creditsFixed +
+        creditCleanup.renewalsFixed;
+      if (totalFixed > 0) {
+        console.log('[Credits Sanitizer] Normalized legacy negative balances to 0:', creditCleanup);
+      }
+    }
+  } catch (creditErr) {
+    console.warn('[Credits Sanitizer Warning]:', creditErr.message);
+  }
   try {
     await loadFirebaseConfigFromDb({ seedIfEmpty: true });
   } catch (fbErr) {
@@ -42,6 +58,7 @@ const startServer = async () => {
   const notificationController = require('./controllers/notification.controller');
   let isClassAlertScanRunning = false;
   setInterval(() => {
+    if (mongoose.connection.readyState !== 1) return;
     if (isClassAlertScanRunning) return;
     isClassAlertScanRunning = true;
     notificationController
@@ -58,6 +75,7 @@ const startServer = async () => {
   const chatService = require('./services/chat.service');
   let isScheduledDispatchRunning = false;
   setInterval(() => {
+    if (mongoose.connection.readyState !== 1) return;
     if (isScheduledDispatchRunning) return;
     isScheduledDispatchRunning = true;
     chatService

@@ -8,6 +8,7 @@ const { ROLES } = require('../constants/roles');
 
 // List, Schedules, and Dashboard Stats
 router.get('/stats', authenticate, groupController.getGroupStats);
+router.get('/my-schedules', authenticate, groupController.getMyClassSchedules);
 router.get('/schedules', authenticate, groupController.getGroupSchedules);
 router.get('/', authenticate, groupController.listGroups);
 router.post('/upload-avatar', authenticate, authorize([ROLES.ADMIN, ROLES.MANAGER]), chatController.uploadFile);

@@ -2,6 +2,7 @@ const path = require('path');
 const fs = require('fs');
 const Teacher = require('../models/Teacher');
 const payoutService = require('../services/payout.service');
+const { deleteAccountWithCleanup } = require('../services/accountDeletion.service');
 const { normalizeCanonicalPhone } = require('../utils/userLocator');
 const { successResponse, errorResponse } = require('../utils/response');
 const statusCodes = require('../constants/statusCodes');
@@ -93,7 +94,7 @@ const listTeachers = async (req, res, next) => {
     }
 
     if (search && search.trim()) {
-      const q = search.trim();
+      const q = search.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       const regex = new RegExp(q, 'i');
       filter.$or = [
         { name: regex },
@@ -110,8 +111,11 @@ const listTeachers = async (req, res, next) => {
 
     const callerRole = (req.user?.role || '').toUpperCase();
     const isAdmin = ['ADMIN', 'MANAGER'].includes(callerRole);
+    const safePage = Math.max(1, Number(page) || 1);
+    const safeLimit = Math.max(1, Math.min(200, Number(limit) || 100));
+    const skip = (safePage - 1) * safeLimit;
 
-    let query = Teacher.find(filter).sort({ createdAt: -1 }).limit(Number(limit)).lean();
+    let query = Teacher.find(filter).sort({ createdAt: -1 }).skip(skip).limit(safeLimit).lean();
     if (!isAdmin) {
       query = query.select('-hourlyOrClassRate -commissionPercentage -notes -alternativePhoneNumber -alternativeEmail -bankDetails');
     }
@@ -408,14 +412,20 @@ const updateTeacher = async (req, res, next) => {
   }
 };
 
-// Delete Teacher
+// Delete Teacher (with cascading group/auth cleanup)
 const deleteTeacher = async (req, res, next) => {
   try {
-    const deleted = await Teacher.findByIdAndDelete(req.params.id);
-    if (!deleted) {
+    const teacher = await Teacher.findById(req.params.id);
+    if (!teacher) {
       return errorResponse(res, 'Teacher not found.', statusCodes.NOT_FOUND);
     }
-    return successResponse(res, null, 'Teacher deleted successfully.');
+    const result = await deleteAccountWithCleanup({
+      accountInfo: { account: teacher, Model: Teacher, type: 'TEACHER' },
+      actorId: req.user?.userId || 'ADMIN',
+      action: 'ADMIN_TEACHER_DELETED',
+      req,
+    });
+    return successResponse(res, result, 'Teacher deleted successfully.');
   } catch (err) {
     next(err);
   }
@@ -429,9 +439,18 @@ const uploadTeacherAvatar = async (req, res, next) => {
       return errorResponse(res, 'No image file data provided.', statusCodes.BAD_REQUEST);
     }
 
-    const cleanBase64 = fileData.replace(/^data:[^;]+;base64,/, '');
+    const baseName = path.basename(String(fileName));
+    const ext = path.extname(baseName).replace('.', '').toLowerCase() || 'jpg';
+    if (!['jpg', 'jpeg', 'png', 'webp', 'gif'].includes(ext)) {
+      return errorResponse(res, 'Only JPG, PNG, WEBP, or GIF images are allowed for avatars.', statusCodes.BAD_REQUEST);
+    }
+
+    const cleanBase64 = String(fileData).replace(/^data:[^;]+;base64,/, '');
     const buffer = Buffer.from(cleanBase64, 'base64');
-    const safeName = `${Date.now()}_${fileName.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
+    if (buffer.length > 15 * 1024 * 1024) {
+      return errorResponse(res, 'Avatar image must be 15 MB or smaller.', statusCodes.BAD_REQUEST);
+    }
+    const safeName = `${Date.now()}_${baseName.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
     const uploadsDir = path.join(__dirname, '../../uploads');
     const imagesDir = path.join(uploadsDir, 'images');
 

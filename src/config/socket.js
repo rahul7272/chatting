@@ -40,11 +40,20 @@ const initSocket = (httpServer) => {
       }
 
       const qGroupId = url.searchParams.get('groupId');
-      if (qGroupId) {
+      ws.isAuthenticated = Boolean(ws.userId);
+      const remoteAddr = String(req.socket?.remoteAddress || '');
+      const isLoopback = ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(remoteAddr);
+      const reqAdminKey = url.searchParams.get('adminKey') || req.headers['x-admin-key'] || '';
+      const validAdminKey = Boolean(env.auth.adminApiKey && reqAdminKey === env.auth.adminApiKey);
+      ws.isAdminClient =
+        ['ADMIN', 'MANAGER'].includes((ws.userRole || '').toUpperCase()) ||
+        validAdminKey ||
+        (!env.isProduction && isLoopback);
+
+      if (qGroupId && (ws.isAuthenticated || ws.isAdminClient)) {
         ws.rooms.add(qGroupId.toString());
         ws.groupId = qGroupId.toString();
       }
-      ws.isAuthenticated = Boolean(ws.userId);
       ws.userName = url.searchParams.get('userName') || url.searchParams.get('name') || null;
     } catch (e) {
       ws.groupId = null;
@@ -59,6 +68,10 @@ const initSocket = (httpServer) => {
         const socketEvents = require('../constants/socketEvents');
 
         if (payload.action === 'join' && payload.groupId) {
+          if (!ws.userId && !ws.isAdminClient) {
+            ws.send(JSON.stringify({ event: 'error', message: 'Authentication required to join batch rooms.' }));
+            return;
+          }
           const gid = payload.groupId.toString();
           ws.rooms.add(gid);
           ws.groupId = gid;
@@ -130,6 +143,7 @@ const initSocket = (httpServer) => {
           chatService.toggleReaction(payload.messageId, payload.emoji, {
             userId: ws.userId,
             name: payload.name || ws.userName || 'Member',
+            role: ws.userRole || 'STUDENT',
           }).catch((err) => {
             console.warn('[WS reaction error]:', err.message);
           });
@@ -216,12 +230,9 @@ const broadcast = (event, data, targetGroupId = null) => {
     wss.clients.forEach((client) => {
       if (client.readyState === WebSocket.OPEN) {
         const hasRooms = client.rooms && client.rooms.size > 0;
-        const inTargetRoom = targetStr && client.rooms && client.rooms.has(targetStr);
-        const matchesGroupId = targetStr && client.groupId === targetStr;
-        const clientRole = (client.userRole || '').toUpperCase();
-        // Authenticated mobile members must NEVER receive out-of-room batch events as global listeners
-        const isMobileMember = clientRole === 'STUDENT' || clientRole === 'TEACHER';
-        const isGlobalListener = !hasRooms && !client.groupId && !isMobileMember;
+        const inTargetRoom = targetStr && (client.isAuthenticated || client.isAdminClient) && client.rooms && client.rooms.has(targetStr);
+        const matchesGroupId = targetStr && (client.isAuthenticated || client.isAdminClient) && client.groupId === targetStr;
+        const isGlobalListener = client.isAdminClient && !hasRooms && !client.groupId;
 
         // Deliver if:
         // 1. targetGroupId is null (global academy event)

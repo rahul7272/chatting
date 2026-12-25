@@ -48,8 +48,8 @@ const idempotency = (options = {}) => {
 
     const trimmedKey = rawKey.trim();
     // Scope key to user ID if authenticated to avoid cross-tenant / cross-user key collision
-    const userScope = req.user ? (req.user.id || req.user._id || 'user') : 'guest';
-    const storeKey = `${userScope}:${trimmedKey}`;
+    const userScope = req.user ? (req.user.userId || req.user.id || req.user._id || 'user') : 'guest';
+    const storeKey = `${userScope}:${req.method}:${req.originalUrl}:${trimmedKey}`;
 
     const cached = idempotencyStore.get(storeKey);
 
@@ -70,7 +70,10 @@ const idempotency = (options = {}) => {
       }
     }
 
-    // Mark as PENDING during processing
+    // Mark as PENDING during processing (cap map growth under heavy load)
+    if (idempotencyStore.size >= 5000) {
+      idempotencyStore.delete(idempotencyStore.keys().next().value);
+    }
     idempotencyStore.set(storeKey, {
       status: 'PENDING',
       createdAt: Date.now(),

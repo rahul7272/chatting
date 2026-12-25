@@ -25,7 +25,7 @@ const listCourses = async (req, res, next) => {
     }
 
     if (search && search.trim()) {
-      const q = search.trim();
+      const q = search.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       const regex = new RegExp(q, 'i');
       filter.$or = [{ name: regex }, { code: regex }, { category: regex }];
     }
@@ -58,9 +58,10 @@ const createCourse = async (req, res, next) => {
 
     const trimmedName = name.trim();
 
-    // Check case-insensitive duplicate
+    // Check case-insensitive duplicate (escaped for regex safety)
+    const escapedName = trimmedName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const existing = await Course.findOne({
-      name: { $regex: new RegExp(`^${trimmedName}$`, 'i') },
+      name: { $regex: new RegExp(`^${escapedName}$`, 'i') },
     });
 
     if (existing) {

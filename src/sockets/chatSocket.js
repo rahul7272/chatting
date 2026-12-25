@@ -4,8 +4,12 @@ const { broadcast } = require('../config/socket');
 const logger = require('../utils/logger');
 
 const registerChatHandlers = (io, socket) => {
-  // Join specific group room
+  // Join specific group room (authenticated users only)
   socket.on(socketEvents.JOIN_ROOM, ({ groupId }) => {
+    if (!socket.userId) {
+      socket.emit('error', { message: 'Authentication required to join batch rooms.' });
+      return;
+    }
     if (groupId) {
       const room = `group:${groupId}`;
       socket.join(room);
@@ -45,8 +49,9 @@ const registerChatHandlers = (io, socket) => {
     }
   });
 
-  // Typing indicators broadcast universally
+  // Typing indicators broadcast universally (authenticated users only)
   socket.on(socketEvents.TYPING_START, ({ groupId, userName }) => {
+    if (!socket.userId) return;
     if (groupId) {
       broadcast(
         socketEvents.USER_TYPING,
@@ -61,6 +66,7 @@ const registerChatHandlers = (io, socket) => {
   });
 
   socket.on(socketEvents.TYPING_STOP, ({ groupId }) => {
+    if (!socket.userId) return;
     if (groupId) {
       broadcast(
         socketEvents.USER_STOP_TYPING,
@@ -74,15 +80,16 @@ const registerChatHandlers = (io, socket) => {
   });
 
   // Message read receipts
-  socket.on(socketEvents.MESSAGE_READ, async ({ messageId, groupId, userId, name, avatarUrl, role }) => {
+  socket.on(socketEvents.MESSAGE_READ, async ({ messageId, groupId, name, avatarUrl, role }) => {
     try {
-      const uId = socket.userId || userId;
-      if (messageId && uId) {
+      const uId = socket.userId;
+      if (!uId) return;
+      if (messageId) {
         await chatService.markMessageAsRead(messageId, {
           userId: uId,
           name: name || socket.userName || 'Member',
           avatarUrl: avatarUrl || '',
-          role: role || socket.userRole || 'STUDENT',
+          role: socket.userRole || role || 'STUDENT',
         });
       }
     } catch (e) {

@@ -36,7 +36,7 @@ const AttendanceSchema = new mongoose.Schema(
     },
     status: {
       type: String,
-      enum: ['PRESENT', 'ABSENT', 'EXCUSED', 'LEAVE'],
+      enum: ['PRESENT', 'ABSENT', 'EXCUSED', 'LEAVE', 'LATE', 'HALF_DAY'],
       required: true,
     },
     creditDeducted: {
@@ -66,6 +66,17 @@ const AttendanceSchema = new mongoose.Schema(
   }
 );
 
+AttendanceSchema.pre('validate', function (next) {
+  for (const field of ['groupId', 'studentId', 'teacherId']) {
+    if (typeof this[field] === 'string' && mongoose.Types.ObjectId.isValid(this[field])) {
+      this[field] = new mongoose.Types.ObjectId(this[field]);
+    }
+  }
+  next();
+});
+
 AttendanceSchema.index({ groupId: 1, studentId: 1, classDate: 1 }, { unique: true });
+AttendanceSchema.index({ classDate: -1, status: 1 });
+AttendanceSchema.index({ studentId: 1, classDate: -1 });
 
 module.exports = mongoose.model('Attendance', AttendanceSchema);

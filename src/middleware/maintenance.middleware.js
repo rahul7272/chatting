@@ -15,7 +15,7 @@ const maintenanceMiddleware = (req, res, next) => {
       code: 'MAINTENANCE_MODE',
       message: 'Academy servers are currently undergoing scheduled maintenance.',
       estimatedReturn: process.env.MAINTENANCE_ESTIMATED_RETURN || 'Today at 02:00 AM IST',
-      supportContact: 'support@academy.com',
+      supportContact: 'saptaswarofficial@gmail.com',
       retryable: true,
     });
   }

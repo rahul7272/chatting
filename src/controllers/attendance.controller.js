@@ -1,5 +1,6 @@
 const mongoose = require('mongoose');
 const Attendance = require('../models/Attendance');
+const AttendanceSettings = require('../models/AttendanceSettings');
 const User = require('../models/User');
 const Student = require('../models/Student');
 const Teacher = require('../models/Teacher');
@@ -9,6 +10,12 @@ const RenewalTask = require('../models/RenewalTask');
 const TeacherLedger = require('../models/TeacherLedger');
 const AuditLog = require('../models/AuditLog');
 const { writeAuditLog } = require('../utils/auditLogger');
+const { getIstDateKey } = require('../utils/attendanceHelpers');
+const {
+  clampNonNegativeCredits,
+  computeAttendanceDeduction,
+  computeAttendanceRefund,
+} = require('../utils/creditHelpers');
 const ClassSessionTopic = require('../models/ClassSessionTopic');
 const TeacherRating = require('../models/TeacherRating');
 const Message = require('../models/Message');
@@ -57,8 +64,13 @@ const parseStartTime = (timeStr) => {
 // Status classification helpers for credit deduction:
 // Deductible: PRESENT (attended) and ABSENT (unexcused absence) both deduct 1 credit (-1)
 // Exempt: LEAVE and EXCUSED (approved leaves) do NOT deduct credits (0 deduction)
-const isCreditDeductible = (st) => st === 'PRESENT' || st === 'ABSENT';
-const isCreditExempt = (st) => st === 'LEAVE' || st === 'EXCUSED';
+const isCreditDeductible = (st, settings = null) => {
+  if (st === 'PRESENT' || st === 'ABSENT') return true;
+  if (st === 'LATE') return settings ? settings.deductCreditOnLate !== false : true;
+  if (st === 'HALF_DAY') return settings ? settings.deductCreditOnHalfDay === true : false;
+  return false;
+};
+const isCreditExempt = (st, settings = null) => !isCreditDeductible(st, settings);
 const isClearAttendanceStatus = (st) => {
   if (st === null || st === undefined) return true;
   const normalized = String(st).trim().toUpperCase();
@@ -70,7 +82,8 @@ const isClearAttendanceStatus = (st) => {
     normalized === 'NULL'
   );
 };
-const isSupportedMarkedStatus = (st) => isCreditDeductible(st) || isCreditExempt(st);
+const isSupportedMarkedStatus = (st) =>
+  ['PRESENT', 'ABSENT', 'LEAVE', 'EXCUSED', 'LATE', 'HALF_DAY'].includes(st);
 const isTeacherAssignedToGroup = (group, userId) => {
   if (!group || !userId) return false;
   const uid = userId.toString();
@@ -110,6 +123,24 @@ const markAttendance = async (req, res, next) => {
       return errorResponse(res, 'Target group / batch not found.', statusCodes.NOT_FOUND);
     }
 
+    const isAdminOrManager =
+      userRole === ROLES.ADMIN ||
+      userRole === ROLES.MANAGER ||
+      req.user?.isDevAdmin ||
+      req.user?.isApiAdmin;
+
+    if (!isAdminOrManager && group.status !== 'Active') {
+      return errorResponse(
+        res,
+        group.status === 'Paused'
+          ? 'This batch is currently paused by administrator. Attendance marking is disabled.'
+          : 'This batch is currently inactive or unavailable.',
+        statusCodes.FORBIDDEN
+      );
+    }
+
+    const settings = await AttendanceSettings.getSingleton();
+
     // Normalize date to UTC midnight for consistent daily uniqueness
     const parsedDate = new Date(classDate);
     if (isNaN(parsedDate.getTime())) {
@@ -118,9 +149,24 @@ const markAttendance = async (req, res, next) => {
     const dateOnlyStr = parsedDate.toISOString().split('T')[0];
     const normalizedClassDate = new Date(`${dateOnlyStr}T00:00:00.000Z`);
 
-    // RESTRICTION: Teachers can only update attendance for today or yesterday (last 1 day)
+    if (!settings.allowFutureDates && dateOnlyStr > getIstDateKey()) {
+      return errorResponse(
+        res,
+        'Attendance cannot be marked in advance for future dates.',
+        statusCodes.BAD_REQUEST
+      );
+    }
+
+    // RESTRICTION: Teachers can only update attendance within configured window (default today or yesterday)
     const isTeacher = userRole === ROLES.TEACHER;
     if (isTeacher) {
+      if (settings.teacherCanMarkStudentAttendance === false) {
+        return errorResponse(
+          res,
+          'Teachers are currently restricted from marking student attendance by administrator settings.',
+          statusCodes.FORBIDDEN
+        );
+      }
       // 1. Verify batch teacher assignment authorization (Anti-IDOR)
       if (!isTeacherAssignedToGroup(group, userId)) {
         return errorResponse(res, 'Access denied: You are not assigned as the instructor for this batch.', statusCodes.FORBIDDEN);
@@ -133,44 +179,46 @@ const markAttendance = async (req, res, next) => {
 
       // Allow timezone differences (e.g. IST UTC+5:30 where local day starts up to 1 day ahead of UTC):
       // diffDays < -1 means 2 or more days in advance (genuine future date)
-      if (diffDays < -1) {
+      if (!settings.allowFutureDates && diffDays < -1) {
         return errorResponse(
           res,
           'Attendance cannot be marked in advance for future dates.',
           statusCodes.BAD_REQUEST
         );
       }
-      if (diffDays > 2) {
+      const allowedPastWindow = Math.max(1, Number(settings.teacherCanEditPastDays ?? 1) + 1);
+      if (diffDays > allowedPastWindow) {
         return errorResponse(
           res,
-          'Teachers are restricted to updating attendance for today and yesterday only. Older records are locked.',
+          `Teachers are restricted to updating attendance within the past ${settings.teacherCanEditPastDays ?? 1} day(s). Older records are locked.`,
           statusCodes.FORBIDDEN
         );
       }
 
       // CLASS START TIME VALIDATION:
-      // Attendance cannot be marked before the scheduled class time has started!
-      // (e.g. class is at 8:00 PM, but current time is 7:00 PM)
-      const tz = group.schedule?.timezone || 'Asia/Kolkata';
-      const now = new Date();
-      const nowInTz = new Date(now.toLocaleString('en-US', { timeZone: tz }));
+      // Attendance cannot be marked before the scheduled class time has started (when enabled)
+      if (settings.enforceClassStartTimeForTeachers !== false) {
+        const tz = group.schedule?.timezone || 'Asia/Kolkata';
+        const now = new Date();
+        const nowInTz = new Date(now.toLocaleString('en-US', { timeZone: tz }));
 
-      const [cYear, cMonth, cDay] = dateOnlyStr.split('-').map(Number);
-      const startTimeStr = group.schedule?.startTime || '05:00 PM';
-      const { hour: startHour, minute: startMinute } = parseStartTime(startTimeStr);
-      const scheduledClassStart = new Date(cYear, cMonth - 1, cDay, startHour, startMinute, 0);
+        const [cYear, cMonth, cDay] = dateOnlyStr.split('-').map(Number);
+        const startTimeStr = group.schedule?.startTime || '05:00 PM';
+        const { hour: startHour, minute: startMinute } = parseStartTime(startTimeStr);
+        const scheduledClassStart = new Date(cYear, cMonth - 1, cDay, startHour, startMinute, 0);
 
-      if (nowInTz.getTime() < scheduledClassStart.getTime()) {
-        const remainingMinutes = Math.ceil((scheduledClassStart.getTime() - nowInTz.getTime()) / 60000);
-        const remHours = Math.floor(remainingMinutes / 60);
-        const remMins = remainingMinutes % 60;
-        const timeRemainingStr = remHours > 0 ? `${remHours}h ${remMins}m` : `${remMins}m`;
+        if (nowInTz.getTime() < scheduledClassStart.getTime()) {
+          const remainingMinutes = Math.ceil((scheduledClassStart.getTime() - nowInTz.getTime()) / 60000);
+          const remHours = Math.floor(remainingMinutes / 60);
+          const remMins = remainingMinutes % 60;
+          const timeRemainingStr = remHours > 0 ? `${remHours}h ${remMins}m` : `${remMins}m`;
 
-        return errorResponse(
-          res,
-          `Attendance cannot be marked before the scheduled class time (${startTimeStr}). Class starts in ${timeRemainingStr}.`,
-          statusCodes.BAD_REQUEST
-        );
+          return errorResponse(
+            res,
+            `Attendance cannot be marked before the scheduled class time (${startTimeStr}). Class starts in ${timeRemainingStr}.`,
+            statusCodes.BAD_REQUEST
+          );
+        }
       }
     }
 
@@ -196,20 +244,30 @@ const markAttendance = async (req, res, next) => {
     const processedRecords = [];
     const clearedStudentIds = [];
 
+    const permittedSet = new Set(
+      settings.permittedStudentStatuses || ['PRESENT', 'ABSENT', 'LEAVE', 'EXCUSED', 'LATE', 'HALF_DAY']
+    );
+    const defaultSessionTime =
+      req.body.sessionTime ||
+      (group.schedule?.startTime && group.schedule?.endTime
+        ? `${group.schedule.startTime} - ${group.schedule.endTime}`
+        : group.schedule?.startTime || group.scheduleTime || '');
+
     for (const item of normalizedInputRecords) {
       if (!item || !item.studentId) continue;
 
       const studentId = item.studentId;
       const shouldClear = isClearAttendanceStatus(item.status);
       const newStatus = shouldClear ? null : String(item.status).trim().toUpperCase();
-      if (!shouldClear && !isSupportedMarkedStatus(newStatus)) {
+      if (!shouldClear && (!isSupportedMarkedStatus(newStatus) || !permittedSet.has(newStatus))) {
         return errorResponse(
           res,
-          `Invalid attendance status "${item.status}". Allowed values: PRESENT, ABSENT, LEAVE, EXCUSED, or empty to clear.`,
+          `Invalid or disabled attendance status "${item.status}". Allowed values: ${Array.from(permittedSet).join(', ')}.`,
           statusCodes.BAD_REQUEST
         );
       }
       const remarks = item.remarks || '';
+      const sessionTime = item.sessionTime || defaultSessionTime;
 
       const sIdStr = studentId.toString();
       const sIdObj = mongoose.Types.ObjectId.isValid(sIdStr) ? new mongoose.Types.ObjectId(sIdStr) : null;
@@ -236,21 +294,21 @@ const markAttendance = async (req, res, next) => {
           if (attendance.creditDeducted) {
             const student = await findStudent(studentId);
             if (student) {
-              const newBalance = (student.enrolledCreditBalance || 0) + 1;
-              student.enrolledCreditBalance = newBalance;
+              const refund = computeAttendanceRefund(student.enrolledCreditBalance, 1);
+              student.enrolledCreditBalance = refund.newBalance;
               await student.save({ validateModifiedOnly: true });
 
               await Credit.create({
                 studentId: student._id,
-                delta: +1,
-                resultingBalance: newBalance,
+                delta: refund.actualDelta,
+                resultingBalance: refund.newBalance,
                 reason: 'ATTENDANCE_CORRECTION',
                 referenceId: attendance._id,
               });
             }
           }
 
-          if (attendance.payoutCalculated || isCreditDeductible(oldStatus)) {
+          if (attendance.payoutCalculated || isCreditDeductible(oldStatus, settings)) {
             await payoutService.reverseTeacherEarning(attendance._id, 'ATTENDANCE_CLEARED_TO_EMPTY');
           }
 
@@ -274,11 +332,12 @@ const markAttendance = async (req, res, next) => {
         // UPDATE existing record
         const oldStatus = attendance.status;
         const wasDeducted = Boolean(attendance.creditDeducted);
-        const isNowDeductible = isCreditDeductible(newStatus);
-        const isNowExempt = isCreditExempt(newStatus);
+        const isNowDeductible = isCreditDeductible(newStatus, settings);
+        const isNowExempt = isCreditExempt(newStatus, settings);
 
         attendance.status = newStatus;
         attendance.remarks = remarks;
+        attendance.sessionTime = sessionTime;
         attendance.markedBy = userId;
         if (hasTopicInput || (sessionTopic && !attendance.topic)) {
           attendance.topic = sessionTopic;
@@ -294,30 +353,35 @@ const markAttendance = async (req, res, next) => {
         if (!wasDeducted && isNowDeductible) {
           const student = await findStudent(studentId);
           if (student) {
-            const newBalance = (student.enrolledCreditBalance || 0) - 1;
-            student.enrolledCreditBalance = newBalance;
-            await student.save({ validateModifiedOnly: true });
+            const ded = computeAttendanceDeduction(student.enrolledCreditBalance, 1);
 
-            await Credit.create({
-              studentId: student._id,
-              delta: -1,
-              resultingBalance: newBalance,
-              reason: newStatus === 'PRESENT' ? 'CLASS_ATTENDANCE' : 'UNEXCUSED_ABSENCE',
-              referenceId: attendance._id,
-            });
+            if (ded.shouldDeduct || ded.healLegacyNegative) {
+              student.enrolledCreditBalance = ded.newBalance;
+              await student.save({ validateModifiedOnly: true });
+            }
 
-            if (newBalance <= 1) {
+            if (ded.shouldDeduct) {
+              await Credit.create({
+                studentId: student._id,
+                delta: ded.actualDelta,
+                resultingBalance: ded.newBalance,
+                reason: newStatus === 'PRESENT' ? 'CLASS_ATTENDANCE' : 'UNEXCUSED_ABSENCE',
+                referenceId: attendance._id,
+              });
+            }
+
+            if (ded.newBalance <= 1) {
               const existingTask = await RenewalTask.findOne({ studentId: student._id, status: 'PENDING' });
               if (!existingTask) {
                 await RenewalTask.create({
                   studentId: student._id,
-                  currentBalance: newBalance,
+                  currentBalance: ded.newBalance,
                   status: 'PENDING',
                 });
               }
             }
 
-            attendance.creditDeducted = true;
+            attendance.creditDeducted = ded.shouldDeduct;
 
             await writeAuditLog({
               req,
@@ -326,7 +390,7 @@ const markAttendance = async (req, res, next) => {
               entity: 'Attendance',
               entityId: attendance._id,
               oldValue: { status: oldStatus, creditDeducted: false },
-              newValue: { status: newStatus, creditDeducted: true },
+              newValue: { status: newStatus, creditDeducted: ded.shouldDeduct },
             });
           }
         }
@@ -334,14 +398,14 @@ const markAttendance = async (req, res, next) => {
         else if (wasDeducted && isNowExempt) {
           const student = await findStudent(studentId);
           if (student) {
-            const newBalance = (student.enrolledCreditBalance || 0) + 1;
-            student.enrolledCreditBalance = newBalance;
+            const refund = computeAttendanceRefund(student.enrolledCreditBalance, 1);
+            student.enrolledCreditBalance = refund.newBalance;
             await student.save({ validateModifiedOnly: true });
 
             await Credit.create({
               studentId: student._id,
-              delta: +1,
-              resultingBalance: newBalance,
+              delta: refund.actualDelta,
+              resultingBalance: refund.newBalance,
               reason: 'ATTENDANCE_CORRECTION',
               referenceId: attendance._id,
             });
@@ -376,7 +440,7 @@ const markAttendance = async (req, res, next) => {
           });
           attendance.payoutCalculated = true;
 
-          if (isCreditExempt(oldStatus)) {
+          if (isCreditExempt(oldStatus, settings)) {
             await writeAuditLog({
               req,
               actorId: userId,
@@ -389,7 +453,7 @@ const markAttendance = async (req, res, next) => {
               newValue: { status: newStatus, payoutStatus: 'PENDING' },
             });
           }
-        } else if (isNowExempt && isCreditDeductible(oldStatus)) {
+        } else if (isNowExempt && isCreditDeductible(oldStatus, settings)) {
           // Switching from PRESENT or ABSENT to LEAVE/EXCUSED: reverse the teacher payout
           await payoutService.reverseTeacherEarning(attendance._id, 'ATTENDANCE_CORRECTION');
           attendance.payoutCalculated = false;
@@ -413,6 +477,7 @@ const markAttendance = async (req, res, next) => {
           groupId: gIdObj || gIdStr,
           studentId: sIdObj || sIdStr,
           teacherId,
+          sessionTime,
           classDate: normalizedClassDate,
           status: newStatus,
           markedBy: userId,
@@ -420,21 +485,43 @@ const markAttendance = async (req, res, next) => {
           topic: sessionTopic,
         });
 
-        // If PRESENT or ABSENT: cut 1 credit from student
-        if (isCreditDeductible(newStatus)) {
+        // Persist attendance record first so duplicate-key conflicts abort before credit/payout writes
+        await attendance.save();
+
+        // If credit-deductible status: atomically cut 1 credit only when balance > 0 (never negative)
+        if (isCreditDeductible(newStatus, settings)) {
           const student = await findStudent(studentId);
           if (student) {
-            const newBalance = (student.enrolledCreditBalance || 0) - 1;
-            student.enrolledCreditBalance = newBalance;
-            await student.save({ validateModifiedOnly: true });
+            const StudentModel = student.constructor;
+            // Heal any legacy negative balance cleanly
+            if (typeof student.enrolledCreditBalance === 'number' && student.enrolledCreditBalance < 0) {
+              await StudentModel.updateOne(
+                { _id: student._id, enrolledCreditBalance: { $lt: 0 } },
+                { $set: { enrolledCreditBalance: 0 } }
+              );
+            }
 
-            await Credit.create({
-              studentId: student._id,
-              delta: -1,
-              resultingBalance: newBalance,
-              reason: newStatus === 'PRESENT' ? 'CLASS_ATTENDANCE' : 'UNEXCUSED_ABSENCE',
-              referenceId: attendance._id,
-            });
+            const atomicDeductedStudent = await StudentModel.findOneAndUpdate(
+              { _id: student._id, enrolledCreditBalance: { $gte: 1 } },
+              { $inc: { enrolledCreditBalance: -1 } },
+              { new: true }
+            );
+
+            const shouldDeduct = Boolean(atomicDeductedStudent);
+            const newBalance = clampNonNegativeCredits(
+              atomicDeductedStudent ? atomicDeductedStudent.enrolledCreditBalance : student.enrolledCreditBalance,
+              0
+            );
+
+            if (shouldDeduct) {
+              await Credit.create({
+                studentId: student._id,
+                delta: -1,
+                resultingBalance: newBalance,
+                reason: newStatus === 'PRESENT' ? 'CLASS_ATTENDANCE' : 'UNEXCUSED_ABSENCE',
+                referenceId: attendance._id,
+              });
+            }
 
             if (newBalance <= 1) {
               const existingTask = await RenewalTask.findOne({ studentId: student._id, status: 'PENDING' });
@@ -447,8 +534,6 @@ const markAttendance = async (req, res, next) => {
               }
             }
 
-            attendance.creditDeducted = true;
-
             // Teacher payout is earned in BOTH cases: PRESENT and unexcused ABSENT
             const activeTeacherId = attendance.teacherId || teacherId;
             await payoutService.recordTeacherEarning({
@@ -459,7 +544,9 @@ const markAttendance = async (req, res, next) => {
               classDate: normalizedClassDate,
               attendanceStatus: newStatus,
             });
+            attendance.creditDeducted = shouldDeduct;
             attendance.payoutCalculated = true;
+            await attendance.save();
 
             // Audit log the attendance creation
             await writeAuditLog({
@@ -471,16 +558,16 @@ const markAttendance = async (req, res, next) => {
               entity: 'Attendance',
               entityId: attendance._id,
               oldValue: null,
-              newValue: { status: newStatus, creditDeducted: true, payoutStatus: 'PENDING' },
+              newValue: { status: newStatus, creditDeducted: shouldDeduct, payoutStatus: 'PENDING' },
             });
           }
         } else {
           // Approved LEAVE or EXCUSED: 0 credit cut, 0 payout
           attendance.creditDeducted = false;
           attendance.payoutCalculated = false;
+          await attendance.save();
         }
 
-        await attendance.save();
         processedRecords.push(attendance);
       }
     }
@@ -591,6 +678,14 @@ const getGroupAttendance = async (req, res, next) => {
     }
 
     const callerRole = (req.user?.role || '').toUpperCase();
+    const isAdminOrManager =
+      callerRole === ROLES.ADMIN ||
+      callerRole === ROLES.MANAGER ||
+      req.user?.isDevAdmin ||
+      req.user?.isApiAdmin;
+    if (!isAdminOrManager && ['Draft', 'Inactive', 'Archived'].includes(group.status)) {
+      return errorResponse(res, 'Batch not found or unavailable.', statusCodes.NOT_FOUND);
+    }
     const isStudent = callerRole === ROLES.STUDENT;
 
     // Reliably resolve all enrolled students with their current enrolledCreditBalance
@@ -607,7 +702,9 @@ const getGroupAttendance = async (req, res, next) => {
         const rawEmail = sDoc.email || '';
         const displayPhone = (!isStudent || isSelf) ? rawPhone : (rawPhone.length > 5 ? `${rawPhone.slice(0, 3)}****${rawPhone.slice(-2)}` : '');
         const displayEmail = (!isStudent || isSelf) ? rawEmail : '';
-        const displayBalance = (!isStudent || isSelf) ? (sDoc.enrolledCreditBalance ?? 0) : 0;
+        const displayBalance = (!isStudent || isSelf)
+          ? clampNonNegativeCredits(sDoc.enrolledCreditBalance, 0)
+          : 0;
 
         resolvedStudents.push({
           _id: sDoc._id.toString(),
@@ -685,7 +782,7 @@ const getGroupAttendance = async (req, res, next) => {
               phoneNumber: sDoc.phoneNumber || sDoc.phone || '',
               email: sDoc.email || '',
               avatarUrl: sDoc.avatarUrl || sDoc.avatar || '',
-              enrolledCreditBalance: sDoc.enrolledCreditBalance ?? 0,
+              enrolledCreditBalance: clampNonNegativeCredits(sDoc.enrolledCreditBalance, 0),
             };
           }
         }
@@ -1003,8 +1100,16 @@ const getAdminOverview = async (req, res, next) => {
     const records = rawRecords.map((r) => {
       const gId = (r.groupId?._id || r.groupId || '').toString();
       const dKey = r.classDate ? new Date(r.classDate).toISOString().split('T')[0] : '';
+      const safeStudent =
+        r.studentId && typeof r.studentId === 'object'
+          ? {
+              ...r.studentId,
+              enrolledCreditBalance: clampNonNegativeCredits(r.studentId.enrolledCreditBalance, 0),
+            }
+          : r.studentId;
       return {
         ...r,
+        studentId: safeStudent,
         topic: r.topic || adminTopicMap[`${gId}_${dKey}`] || '',
       };
     });
@@ -1261,6 +1366,22 @@ const updateSessionTopic = async (req, res, next) => {
     const group = await Group.findById(groupId);
     if (!group) {
       return errorResponse(res, 'Target group / batch not found.', statusCodes.NOT_FOUND);
+    }
+
+    const isAdminOrManager =
+      userRole === ROLES.ADMIN ||
+      userRole === ROLES.MANAGER ||
+      req.user?.isDevAdmin ||
+      req.user?.isApiAdmin;
+
+    if (!isAdminOrManager && group.status !== 'Active') {
+      return errorResponse(
+        res,
+        group.status === 'Paused'
+          ? 'This batch is currently paused by administrator. Attendance marking is disabled.'
+          : 'This batch is currently inactive or unavailable.',
+        statusCodes.FORBIDDEN
+      );
     }
 
     const parsedDate = new Date(classDate);

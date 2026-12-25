@@ -5,7 +5,7 @@ const { verifyFirebaseIdToken } = require('../config/firebase');
 const { normalizeCanonicalPhone, phonesMatch } = require('../utils/userLocator');
 const logger = require('../utils/logger');
 
-const ALLOWED_OTP_ROLES = new Set(['STUDENT', 'TEACHER', 'TEACHER_REGISTER']);
+const ALLOWED_OTP_ROLES = new Set(['STUDENT', 'TEACHER', 'TEACHER_REGISTER', 'ACCOUNT_DELETE']);
 
 const normalizeOtpRole = (role) => {
   const normalized = (role || 'STUDENT').toString().trim().toUpperCase();

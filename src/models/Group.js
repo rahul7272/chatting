@@ -239,7 +239,7 @@ const GroupSchema = new mongoose.Schema(
 
 // Ensure status and isActive stay synchronized, and teacherId / teacherIds remain synchronized
 GroupSchema.pre('save', function (next) {
-  if (this.status === 'Inactive' || this.status === 'Archived') {
+  if (['Draft', 'Paused', 'Inactive', 'Archived'].includes(this.status)) {
     this.isActive = false;
   } else if (this.status === 'Active') {
     this.isActive = true;

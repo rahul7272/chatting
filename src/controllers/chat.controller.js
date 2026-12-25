@@ -145,6 +145,9 @@ const votePoll = async (req, res, next) => {
     const message = await chatService.votePoll(messageId, optionIndex, voterData);
     return successResponse(res, { message }, 'Vote recorded successfully.');
   } catch (err) {
+    if (err.message && (err.message.includes('disabled') || err.message.includes('paused') || err.message.includes('unavailable'))) {
+      return errorResponse(res, err.message, statusCodes.FORBIDDEN);
+    }
     if (err.message && (err.message.includes('not found') || err.message.includes('closed') || err.message.includes('Invalid'))) {
       const code = err.message.includes('not found') ? statusCodes.NOT_FOUND : statusCodes.BAD_REQUEST;
       return errorResponse(res, err.message, code);
@@ -174,7 +177,7 @@ const togglePollStatus = async (req, res, next) => {
     const message = await chatService.togglePollStatus(messageId, closed, userData);
     return successResponse(res, { message }, `Poll ${closed ? 'closed' : 'reopened'} successfully.`);
   } catch (err) {
-    if (err.message && err.message.includes('permission')) {
+    if (err.message && (err.message.includes('permission') || err.message.includes('disabled') || err.message.includes('paused') || err.message.includes('unavailable'))) {
       return errorResponse(res, err.message, statusCodes.FORBIDDEN);
     }
     if (err.message && err.message.includes('not found')) {
@@ -352,6 +355,28 @@ const getMessageReadReceipts = async (req, res, next) => {
 /**
  * Upload audio, image, video, or document
  */
+const ALLOWED_UPLOAD_EXTENSIONS = new Set([
+  'jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp',
+  'mp4', 'mov', 'avi', 'mkv', 'webm', '3gp',
+  'mp3', 'm4a', 'wav', 'aac', 'ogg', 'opus', 'flac', 'wma', 'amr',
+  'pdf', 'doc', 'docx', 'ppt', 'pptx', 'odt', 'txt', 'md', 'rtf', 'csv', 'xlsx', 'xls', 'zip',
+]);
+const MAX_UPLOAD_BYTES = 75 * 1024 * 1024; // 75 MB
+
+const safeDecodeFileName = (rawName, fallback) => {
+  try {
+    return decodeURIComponent(String(rawName || fallback));
+  } catch (_) {
+    return String(rawName || fallback);
+  }
+};
+
+const isAllowedUploadFile = (fileName = '') => {
+  const cleanName = path.basename(String(fileName || ''));
+  const ext = path.extname(cleanName).replace('.', '').toLowerCase();
+  return Boolean(ext && ALLOWED_UPLOAD_EXTENSIONS.has(ext));
+};
+
 const resolveUploadCategory = (fileName = '', fileType = '') => {
   const ext = path.extname(fileName).toLowerCase();
   const mime = (fileType || '').toLowerCase();
@@ -365,8 +390,8 @@ const resolveUploadCategory = (fileName = '', fileType = '') => {
   }
 
   if (
-    mime.startsWith('image/') ||
-    ['.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.svg'].includes(ext)
+    (mime.startsWith('image/') && !mime.includes('svg')) ||
+    ['.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp'].includes(ext)
   ) {
     return 'images';
   }
@@ -382,9 +407,20 @@ const resolveUploadCategory = (fileName = '', fileType = '') => {
 };
 
 const saveFileBuffer = (fileData, fileName = `media_${Date.now()}.jpg`, fileType = '', req) => {
-  const cleanBase64 = fileData.replace(/^data:[^;]+;base64,/, '');
+  if (!isAllowedUploadFile(fileName)) {
+    const err = new Error('File type is not permitted for upload.');
+    err.statusCode = statusCodes.BAD_REQUEST;
+    throw err;
+  }
+  const cleanBase64 = String(fileData || '').replace(/^data:[^;]+;base64,/, '');
   const buffer = Buffer.from(cleanBase64, 'base64');
-  const safeName = `${Date.now()}_${Math.random().toString(36).substring(2, 7)}_${fileName.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
+  if (buffer.length > MAX_UPLOAD_BYTES) {
+    const err = new Error('File size exceeds maximum permitted limit of 75 MB.');
+    err.statusCode = statusCodes.BAD_REQUEST;
+    throw err;
+  }
+  const baseName = path.basename(String(fileName));
+  const safeName = `${Date.now()}_${Math.random().toString(36).substring(2, 7)}_${baseName.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
   const uploadsDir = path.join(__dirname, '../../uploads');
 
   const category = resolveUploadCategory(fileName, fileType);
@@ -463,7 +499,10 @@ const uploadFile = async (req, res, next) => {
 const uploadStream = async (req, res, next) => {
   try {
     const rawFileName = req.headers['x-file-name'] || `media_${Date.now()}`;
-    const fileName = decodeURIComponent(rawFileName);
+    const fileName = path.basename(safeDecodeFileName(rawFileName, `media_${Date.now()}`));
+    if (!isAllowedUploadFile(fileName)) {
+      return errorResponse(res, 'File extension is not permitted for upload.', statusCodes.BAD_REQUEST);
+    }
     const fileType = req.headers['x-file-type'] || 'application/octet-stream';
     const category = resolveUploadCategory(fileName, fileType);
     const safeName = `${Date.now()}_${Math.random().toString(36).substring(2, 7)}_${fileName.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
@@ -499,6 +538,11 @@ const uploadStream = async (req, res, next) => {
     req.on('data', (chunk) => {
       if (settled) return;
       totalBytes += chunk.length;
+      if (totalBytes > MAX_UPLOAD_BYTES) {
+        failStream(null, statusCodes.BAD_REQUEST, 'File size exceeds maximum permitted limit of 75 MB.');
+        req.destroy();
+        return;
+      }
       if (!writeStream.write(chunk)) {
         req.pause();
       }
@@ -578,7 +622,7 @@ const editMessage = async (req, res, next) => {
     const message = await chatService.editMessage(messageId, text, userData);
     return successResponse(res, { message }, 'Message updated successfully.');
   } catch (err) {
-    if (err.message && err.message.includes('only edit your own')) {
+    if (err.message && (err.message.includes('only edit your own') || err.message.includes('disabled') || err.message.includes('paused') || err.message.includes('unavailable'))) {
       return errorResponse(res, err.message, statusCodes.FORBIDDEN);
     }
     if (err.message && err.message.includes('not found')) {
@@ -607,7 +651,7 @@ const deleteMessage = async (req, res, next) => {
     const result = await chatService.deleteMessage(messageId, userData, forEveryone);
     return successResponse(res, result, 'Message deleted successfully.');
   } catch (err) {
-    if (err.message && err.message.includes('permission')) {
+    if (err.message && (err.message.includes('permission') || err.message.includes('disabled') || err.message.includes('paused') || err.message.includes('unavailable'))) {
       return errorResponse(res, err.message, statusCodes.FORBIDDEN);
     }
     if (err.message && err.message.includes('not found')) {
@@ -682,11 +726,15 @@ const reactToMessage = async (req, res, next) => {
     const userData = {
       userId,
       name: req.user?.name || req.body.userName || 'Member',
+      role: (req.user?.role || req.body.role || 'STUDENT').toUpperCase(),
     };
 
     const message = await chatService.toggleReaction(messageId, emoji, userData);
     return successResponse(res, { message }, 'Reaction updated.');
   } catch (err) {
+    if (err.message && (err.message.includes('disabled') || err.message.includes('paused') || err.message.includes('unavailable'))) {
+      return errorResponse(res, err.message, statusCodes.FORBIDDEN);
+    }
     if (err.message && err.message.includes('not found')) {
       return errorResponse(res, err.message, statusCodes.NOT_FOUND);
     }
@@ -716,7 +764,7 @@ const pinMessage = async (req, res, next) => {
     if (err.message && err.message.includes('not found')) {
       return errorResponse(res, err.message, statusCodes.NOT_FOUND);
     }
-    if (err.message && (err.message.includes('teacher') || err.message.includes('admin'))) {
+    if (err.message && (err.message.includes('teacher') || err.message.includes('admin') || err.message.includes('disabled') || err.message.includes('paused') || err.message.includes('unavailable'))) {
       return errorResponse(res, err.message, statusCodes.FORBIDDEN);
     }
     next(err);
@@ -847,7 +895,7 @@ const scheduleMessage = async (req, res, next) => {
     if (err.message && (err.message.includes('required') || err.message.includes('format'))) {
       return errorResponse(res, err.message, statusCodes.BAD_REQUEST);
     }
-    if (err.message && (err.message.includes('disabled') || err.message.includes('not found'))) {
+    if (err.message && (err.message.includes('disabled') || err.message.includes('paused') || err.message.includes('unavailable') || err.message.includes('not found'))) {
       const code = err.message.includes('not found') ? statusCodes.NOT_FOUND : statusCodes.FORBIDDEN;
       return errorResponse(res, err.message, code);
     }
@@ -862,7 +910,9 @@ const getScheduledMessages = async (req, res, next) => {
   try {
     const { groupId } = req.params;
     const { status = 'PENDING' } = req.query;
-    const userId = req.user?.role === 'STUDENT' ? (req.user?.userId || req.query.userId) : null;
+    const callerRole = (req.user?.role || '').toUpperCase();
+    const isAdminOrManager = ['ADMIN', 'MANAGER'].includes(callerRole) || req.user?.isDevAdmin || req.user?.isApiAdmin;
+    const userId = !isAdminOrManager ? (req.user?.userId || null) : null;
 
     const scheduledMessages = await chatService.getScheduledMessages(groupId, { status, userId });
     return successResponse(res, { scheduledMessages, count: scheduledMessages.length }, 'Scheduled messages retrieved.');

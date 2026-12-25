@@ -9,6 +9,7 @@ const RenewalTask = require('../models/RenewalTask');
 const TeacherLedger = require('../models/TeacherLedger');
 const AuditLog = require('../models/AuditLog');
 const { resolveStudentBillingMetrics } = require('../utils/studentBilling');
+const { clampNonNegativeCredits } = require('../utils/creditHelpers');
 const { successResponse, errorResponse } = require('../utils/response');
 
 /**
@@ -78,8 +79,12 @@ const getDashboardStats = async (req, res, next) => {
     const totalStudents = allStudents.length;
     const activeStudents = allStudents.filter((s) => s.status !== 'INACTIVE').length;
     const lowCreditStudents = allStudents
-      .filter((s) => Number(s.enrolledCreditBalance || 0) <= 1)
-      .sort((a, b) => Number(a.enrolledCreditBalance || 0) - Number(b.enrolledCreditBalance || 0));
+      .filter((s) => clampNonNegativeCredits(s.enrolledCreditBalance, 0) <= 1)
+      .sort(
+        (a, b) =>
+          clampNonNegativeCredits(a.enrolledCreditBalance, 0) -
+          clampNonNegativeCredits(b.enrolledCreditBalance, 0)
+      );
 
     const totalTuitionContracted = allStudents.reduce((sum, s) => {
       return sum + resolveStudentBillingMetrics(s).studentFee;
@@ -199,7 +204,7 @@ const getDashboardStats = async (req, res, next) => {
               phoneNumber: s.phoneNumber || '',
               avatarUrl: s.avatarUrl || '',
               batchName: s.batchName || 'General Roster',
-              enrolledCreditBalance: s.enrolledCreditBalance ?? 0,
+              enrolledCreditBalance: clampNonNegativeCredits(s.enrolledCreditBalance, 0),
               fee: billing.studentFee,
               frequencyRate: billing.frequencyRate,
               packageClasses: billing.frequencyRate,

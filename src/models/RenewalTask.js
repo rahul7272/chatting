@@ -10,6 +10,7 @@ const RenewalTaskSchema = new mongoose.Schema(
     },
     currentBalance: {
       type: Number,
+      min: [0, 'Renewal balance cannot be negative'],
       required: true,
     },
     status: {

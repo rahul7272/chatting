@@ -99,34 +99,55 @@ const updateAdminFirebaseConfig = async (req, res, next) => {
       ''
     ).trim();
 
+    const isProjectSwitch = Boolean(
+      nextProjectId &&
+        existingCc.projectId &&
+        nextProjectId !== String(existingCc.projectId).trim()
+    );
+
     const nextAuthDomain = (
       incomingCc.authDomain ??
       gsExtracted.authDomain ??
-      existingCc.authDomain ??
+      (isProjectSwitch ? '' : existingCc.authDomain) ??
       (nextProjectId ? `${nextProjectId}.firebaseapp.com` : '')
-    ).trim();
+    ).trim() || (nextProjectId ? `${nextProjectId}.firebaseapp.com` : '');
 
     const nextStorageBucket = (
       incomingCc.storageBucket ??
       gsExtracted.storageBucket ??
-      existingCc.storageBucket ??
+      (isProjectSwitch ? '' : existingCc.storageBucket) ??
       (nextProjectId ? `${nextProjectId}.firebasestorage.app` : '')
-    ).trim();
+    ).trim() || (nextProjectId ? `${nextProjectId}.firebasestorage.app` : '');
 
     const nextClientConfig = {
       projectId: nextProjectId,
       messagingSenderId: (
         incomingCc.messagingSenderId ??
         gsExtracted.messagingSenderId ??
-        existingCc.messagingSenderId ??
+        (isProjectSwitch ? '' : existingCc.messagingSenderId) ??
         ''
       ).trim(),
       storageBucket: nextStorageBucket,
       authDomain: nextAuthDomain,
-      webClientId: (incomingCc.webClientId ?? gsExtracted.webClientId ?? existingCc.webClientId ?? '').trim(),
+      webClientId: (
+        incomingCc.webClientId ??
+        gsExtracted.webClientId ??
+        (isProjectSwitch ? '' : existingCc.webClientId) ??
+        ''
+      ).trim(),
       android: {
-        apiKey: (incomingCc.android?.apiKey ?? gsExtracted.android?.apiKey ?? existingCc.android?.apiKey ?? '').trim(),
-        appId: (incomingCc.android?.appId ?? gsExtracted.android?.appId ?? existingCc.android?.appId ?? '').trim(),
+        apiKey: (
+          incomingCc.android?.apiKey ??
+          gsExtracted.android?.apiKey ??
+          (isProjectSwitch ? '' : existingCc.android?.apiKey) ??
+          ''
+        ).trim(),
+        appId: (
+          incomingCc.android?.appId ??
+          gsExtracted.android?.appId ??
+          (isProjectSwitch ? '' : existingCc.android?.appId) ??
+          ''
+        ).trim(),
         packageName: (
           incomingCc.android?.packageName ??
           gsExtracted.android?.packageName ??
@@ -138,19 +159,25 @@ const updateAdminFirebaseConfig = async (req, res, next) => {
             ? incomingCc.android.registeredSha1s
             : gsExtracted.android?.registeredSha1s !== undefined
               ? gsExtracted.android.registeredSha1s
-              : existingCc.android?.registeredSha1s
+              : isProjectSwitch
+                ? []
+                : existingCc.android?.registeredSha1s
         ),
       },
       ios: {
-        apiKey: (incomingCc.ios?.apiKey ?? existingCc.ios?.apiKey ?? '').trim(),
-        appId: (incomingCc.ios?.appId ?? existingCc.ios?.appId ?? '').trim(),
+        apiKey: (incomingCc.ios?.apiKey ?? (isProjectSwitch ? '' : existingCc.ios?.apiKey) ?? '').trim(),
+        appId: (incomingCc.ios?.appId ?? (isProjectSwitch ? '' : existingCc.ios?.appId) ?? '').trim(),
         bundleId: (incomingCc.ios?.bundleId ?? existingCc.ios?.bundleId ?? '').trim(),
       },
       web: {
-        apiKey: (incomingCc.web?.apiKey ?? existingCc.web?.apiKey ?? '').trim(),
-        appId: (incomingCc.web?.appId ?? existingCc.web?.appId ?? '').trim(),
-        authDomain: (incomingCc.web?.authDomain ?? nextAuthDomain ?? existingCc.web?.authDomain ?? '').trim(),
-        measurementId: (incomingCc.web?.measurementId ?? existingCc.web?.measurementId ?? '').trim(),
+        apiKey: (incomingCc.web?.apiKey ?? (isProjectSwitch ? '' : existingCc.web?.apiKey) ?? '').trim(),
+        appId: (incomingCc.web?.appId ?? (isProjectSwitch ? '' : existingCc.web?.appId) ?? '').trim(),
+        authDomain: (incomingCc.web?.authDomain ?? nextAuthDomain ?? '').trim(),
+        measurementId: (
+          incomingCc.web?.measurementId ??
+          (isProjectSwitch ? '' : existingCc.web?.measurementId) ??
+          ''
+        ).trim(),
       },
     };
 

@@ -25,11 +25,11 @@ class AttendanceService {
         payoutCalculated: false,
       });
 
-      // Only PRESENT and ABSENT deduct 1 credit (-1) and credit teacher payout; LEAVE/EXCUSED/empty never do
+      // Only PRESENT and ABSENT attempt to deduct 1 credit (-1) (clamped at >= 0) and credit teacher payout; LEAVE/EXCUSED/empty never do
       if (isDeductible) {
         const reason = status === 'PRESENT' ? 'CLASS_ATTENDANCE' : 'UNEXCUSED_ABSENCE';
-        await creditService.deductCreditForClass(item.studentId, attendance._id, reason);
-        attendance.creditDeducted = true;
+        const remainingBalance = await creditService.deductCreditForClass(item.studentId, attendance._id, reason);
+        attendance.creditDeducted = remainingBalance !== null && remainingBalance !== undefined;
 
         // Teacher payout is earned in both cases (PRESENT and unexcused ABSENT)
         await payoutService.recordTeacherEarning({
