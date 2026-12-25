@@ -258,6 +258,10 @@ function buildStudentManagementDataset({
       name: stu.name || 'Unnamed Student',
       email: stu.email || '',
       phoneNumber: stu.phoneNumber || '',
+      dob: stu.dob || null,
+      age: stu.age !== undefined && stu.age !== null ? stu.age : null,
+      preferredCourse: stu.preferredCourse || '',
+      emailVerified: Boolean(stu.emailVerified),
       avatarUrl: stu.avatarUrl || stu.avatar || null,
       studentLevel: stu.studentLevel || 'Beginner',
       enrolledCreditBalance: creditBalance,
@@ -598,6 +602,7 @@ function queryCategoryRows(rows = [], category, params = {}) {
         item.enrollmentNo,
         item.studentId,
         item.courseName,
+        item.preferredCourse,
         item.batchTitle,
       ]
         .filter(Boolean)

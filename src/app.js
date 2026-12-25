@@ -103,6 +103,14 @@ app.use(maintenanceMiddleware);
 
 // Fast-fail middleware: if DB is disconnected, immediately attempt reconnect and notify client
 app.use('/api/v1', (req, res, next) => {
+  if (
+    req.method === 'GET' &&
+    (req.path === '/health' ||
+      req.path === '/app/version' ||
+      req.path.startsWith('/public/'))
+  ) {
+    return next();
+  }
   if (mongoose.connection.readyState === 0) {
     connectDB(); // Ensure reconnection is actively triggered
     return res.status(503).json({

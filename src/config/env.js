@@ -49,6 +49,7 @@ module.exports = {
     // Fixed test OTP is disabled unless explicitly enabled outside production
     allowDevTestOtp: !isProduction && process.env.ALLOW_DEV_TEST_OTP === 'true',
     devTestOtp: (process.env.DEV_TEST_OTP || '').trim(),
+    allowDevConsoleEmailOtp: !isProduction && process.env.ALLOW_DEV_CONSOLE_EMAIL_OTP === 'true',
     allowStudentSelfSignup: process.env.ALLOW_STUDENT_SELF_SIGNUP !== 'false',
     requireGoogleIdToken: isProduction || process.env.REQUIRE_GOOGLE_ID_TOKEN === 'true',
     smsWebhookUrl: (process.env.SMS_WEBHOOK_URL || '').trim(),
@@ -56,6 +57,17 @@ module.exports = {
     otpTtlSeconds: Number(process.env.OTP_TTL_SECONDS) || 300,
     otpResendCooldownSeconds: Number(process.env.OTP_RESEND_COOLDOWN_SECONDS) || 30,
     otpMaxAttempts: Number(process.env.OTP_MAX_ATTEMPTS) || 5,
+  },
+  smtp: {
+    host: (process.env.SMTP_HOST || '').trim(),
+    port: Number(process.env.SMTP_PORT) || 587,
+    secure: process.env.SMTP_SECURE === 'true',
+    username: (process.env.SMTP_USER || process.env.SMTP_USERNAME || '').trim(),
+    password: (process.env.SMTP_PASS || process.env.SMTP_PASSWORD || '').trim(),
+    fromName: (process.env.SMTP_FROM_NAME || 'Sapta Swar Academy').trim(),
+    fromEmail: (process.env.SMTP_FROM_EMAIL || process.env.SMTP_USER || '').trim(),
+    replyTo: (process.env.SMTP_REPLY_TO || '').trim(),
+    encryptionKey: (process.env.SMTP_ENCRYPTION_KEY || '').trim(),
   },
   cors: {
     clientUrl: process.env.CLIENT_URL || 'http://localhost:5173',

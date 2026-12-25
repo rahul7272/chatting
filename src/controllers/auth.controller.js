@@ -1,10 +1,14 @@
+const bcrypt = require('bcryptjs');
 const { successResponse, errorResponse } = require('../utils/response');
 const statusCodes = require('../constants/statusCodes');
 const jwtHelper = require('../utils/jwtHelper');
 const Student = require('../models/Student');
 const Teacher = require('../models/Teacher');
+const User = require('../models/User');
+const Course = require('../models/Course');
 const env = require('../config/env');
 const { verifyGoogleOrFirebaseToken } = require('../config/firebase');
+const { broadcast } = require('../config/socket');
 const logger = require('../utils/logger');
 const otpService = require('../services/otp.service');
 const authService = require('../services/auth.service');
@@ -13,9 +17,167 @@ const {
   findAccountById,
   findAccountByEmail,
   findAccountByPhone,
+  findAccountByIdentifier,
+  maskEmailAddress,
   normalizeCanonicalPhone,
+  buildPhoneQuery,
+  buildEmailQuery,
   isAccountActive,
 } = require('../utils/userLocator');
+
+const DEFAULT_FALLBACK_COURSES = [
+  { name: 'Harmonium', category: 'Instrument', icon: '🎹', code: 'HARM-01' },
+  { name: 'Keyboard / Piano', category: 'Instrument', icon: '🎹', code: 'KEYB-01' },
+  { name: 'Classical Vocal', category: 'Vocal', icon: '🎤', code: 'VOC-01' },
+  { name: 'Light Music / Singing', category: 'Vocal', icon: '🎶', code: 'VOC-02' },
+  { name: 'Tabla', category: 'Instrument', icon: '🪘', code: 'TABL-01' },
+  { name: 'Guitar', category: 'Instrument', icon: '🎸', code: 'GUIT-01' },
+  { name: 'Flute', category: 'Instrument', icon: '🎵', code: 'FLUT-01' },
+  { name: 'Violin', category: 'Instrument', icon: '🎻', code: 'VIOL-01' },
+  { name: 'Sitar', category: 'Instrument', icon: '🪕', code: 'SITR-01' },
+];
+
+const sanitizeAuthUser = (accountDoc) => {
+  if (!accountDoc) return null;
+  const plain =
+    typeof accountDoc.toObject === 'function' ? accountDoc.toObject() : { ...accountDoc };
+  const hasPassword = Boolean(plain.passwordHash || plain.passwordUpdatedAt);
+  delete plain.passwordHash;
+  return {
+    ...plain,
+    hasPassword,
+  };
+};
+
+const parseDobAndAge = (rawDob) => {
+  const clean = String(rawDob || '').trim();
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(clean);
+  if (!match) {
+    const err = new Error('Please enter a valid Date of Birth in YYYY-MM-DD format.');
+    err.statusCode = statusCodes.BAD_REQUEST;
+    throw err;
+  }
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  if (
+    dt.getUTCFullYear() !== year ||
+    dt.getUTCMonth() + 1 !== month ||
+    dt.getUTCDate() !== day
+  ) {
+    const err = new Error('Invalid calendar date selected for Date of Birth.');
+    err.statusCode = statusCodes.BAD_REQUEST;
+    throw err;
+  }
+
+  const now = new Date();
+  if (dt.getTime() > now.getTime()) {
+    const err = new Error('Date of Birth cannot be in the future.');
+    err.statusCode = statusCodes.BAD_REQUEST;
+    throw err;
+  }
+
+  let age = now.getUTCFullYear() - year;
+  const mDiff = now.getUTCMonth() + 1 - month;
+  if (mDiff < 0 || (mDiff === 0 && now.getUTCDate() < day)) {
+    age -= 1;
+  }
+
+  if (age < 3 || age > 110) {
+    const err = new Error('Please enter a valid Date of Birth (age must be between 3 and 110 years).');
+    err.statusCode = statusCodes.BAD_REQUEST;
+    throw err;
+  }
+
+  return { dob: clean, age };
+};
+
+const validatePasswordInput = (rawPassword, label = 'Password') => {
+  const pwd = typeof rawPassword === 'string' ? rawPassword : '';
+  if (pwd.length < 8 || pwd.trim().length < 8) {
+    const err = new Error(`${label} must be at least 8 characters long.`);
+    err.statusCode = statusCodes.BAD_REQUEST;
+    throw err;
+  }
+  if (pwd.length > 128) {
+    const err = new Error(`${label} must be 128 characters or fewer.`);
+    err.statusCode = statusCodes.BAD_REQUEST;
+    throw err;
+  }
+  return pwd;
+};
+
+const resolveAvailableCourse = async (preferredCourseInput) => {
+  const cleanCourse = String(preferredCourseInput || '').trim();
+  if (!cleanCourse) {
+    const err = new Error('Please select a course you want to learn.');
+    err.statusCode = statusCodes.BAD_REQUEST;
+    throw err;
+  }
+
+  const totalCount = await Course.countDocuments();
+  if (totalCount === 0) {
+    await Course.insertMany(DEFAULT_FALLBACK_COURSES).catch(() => {});
+  }
+
+  const activeCourses = await Course.find({ isActive: true }).select('name').lean();
+  const matched = activeCourses.find(
+    (c) => String(c.name || '').trim().toLowerCase() === cleanCourse.toLowerCase()
+  );
+
+  if (!matched) {
+    const err = new Error(
+      `Course "${cleanCourse}" is not currently available for enrollment. Please select a course from the list.`
+    );
+    err.statusCode = statusCodes.BAD_REQUEST;
+    throw err;
+  }
+
+  return String(matched.name).trim();
+};
+
+const checkStudentRegistrationConflicts = async ({ cleanPhone, cleanEmail }) => {
+  const existingByPhone = await findAccountByPhone(cleanPhone, 'STUDENT');
+  if (existingByPhone && existingByPhone.account) {
+    return {
+      status: statusCodes.CONFLICT,
+      message: 'A student account already exists with this mobile number. Please sign in or reset your password.',
+    };
+  }
+
+  const existingByEmail = await findAccountByEmail(cleanEmail, 'STUDENT');
+  if (existingByEmail && existingByEmail.account) {
+    return {
+      status: statusCodes.CONFLICT,
+      message: 'A student account already exists with this email address. Please sign in or use Forgot Password.',
+    };
+  }
+
+  const phoneQuery = buildPhoneQuery(cleanPhone, true);
+  if (phoneQuery) {
+    const legacyPhoneMatch = await User.findOne({ role: 'STUDENT', ...phoneQuery }).lean();
+    if (legacyPhoneMatch) {
+      return {
+        status: statusCodes.CONFLICT,
+        message: 'An account already exists with this mobile number. Please sign in or reset your password.',
+      };
+    }
+  }
+
+  const emailQuery = buildEmailQuery(cleanEmail, true);
+  if (emailQuery) {
+    const legacyEmailMatch = await User.findOne({ role: 'STUDENT', ...emailQuery }).lean();
+    if (legacyEmailMatch) {
+      return {
+        status: statusCodes.CONFLICT,
+        message: 'An account already exists with this email address. Please sign in or use Forgot Password.',
+      };
+    }
+  }
+
+  return null;
+};
 
 const ALLOWED_LOGIN_ROLES = new Set(['STUDENT', 'TEACHER']);
 
@@ -246,7 +408,7 @@ const verifyOtp = async (req, res, next) => {
       {
         accessToken: tokens.accessToken,
         refreshToken: tokens.refreshToken,
-        user,
+        user: sanitizeAuthUser(user),
         role: tokens.role,
         isNewUser,
         requiresProfileCompletion,
@@ -395,7 +557,7 @@ const googleAuth = async (req, res, next) => {
       {
         accessToken: tokens.accessToken,
         refreshToken: tokens.refreshToken,
-        user,
+        user: sanitizeAuthUser(user),
         role: tokens.role,
         isNewUser,
         requiresProfileCompletion,
@@ -424,7 +586,7 @@ const getMe = async (req, res, next) => {
     }
 
     return successResponse(res, {
-      user: resolved.accountInfo.account,
+      user: sanitizeAuthUser(resolved.accountInfo.account),
       role: resolved.accountInfo.account.role || resolved.accountInfo.type,
     });
   } catch (err) {
@@ -474,7 +636,7 @@ const refreshToken = async (req, res, next) => {
       {
         accessToken: tokens.accessToken,
         refreshToken: tokens.refreshToken,
-        user: accountInfo.account,
+        user: sanitizeAuthUser(accountInfo.account),
         role: tokens.role,
       },
       'Session token refreshed successfully.'
@@ -678,12 +840,544 @@ const registerTeacher = async (req, res, next) => {
   }
 };
 
+// Step 1 of Self-Service Student Registration: validate fields & email OTP to verify inbox
+const requestStudentRegisterEmailOtp = async (req, res, next) => {
+  try {
+    if (!env.auth.allowStudentSelfSignup) {
+      return errorResponse(
+        res,
+        'Self-service student registration is disabled. Please contact your academy administrator.',
+        statusCodes.FORBIDDEN
+      );
+    }
+
+    const { name, phoneNumber, email, dob, preferredCourse } = req.body || {};
+
+    const cleanName = typeof name === 'string' ? name.trim() : '';
+    if (cleanName.length < 2) {
+      return errorResponse(res, 'Full name (at least 2 characters) is required.', statusCodes.BAD_REQUEST);
+    }
+
+    const cleanPhone = String(phoneNumber || '').trim();
+    const canonicalPhone = normalizeCanonicalPhone(cleanPhone);
+    if (!canonicalPhone || canonicalPhone.length < 10) {
+      return errorResponse(res, 'Please enter a valid 10-digit mobile number.', statusCodes.BAD_REQUEST);
+    }
+
+    const cleanEmail = String(email || '').trim().toLowerCase();
+    if (!cleanEmail || !EMAIL_PATTERN.test(cleanEmail)) {
+      return errorResponse(res, 'Please enter a valid email address.', statusCodes.BAD_REQUEST);
+    }
+
+    const parsedDob = parseDobAndAge(dob);
+    const resolvedCourse = await resolveAvailableCourse(preferredCourse);
+
+    const conflict = await checkStudentRegistrationConflicts({ cleanPhone, cleanEmail });
+    if (conflict) {
+      return errorResponse(res, conflict.message, conflict.status);
+    }
+
+    const dispatch = await otpService.issueAndSendEmailOtp({
+      email: cleanEmail,
+      purpose: 'EMAIL_REGISTER',
+      role: 'STUDENT',
+      recipientName: cleanName,
+    });
+
+    return successResponse(
+      res,
+      {
+        email: cleanEmail,
+        emailMasked: maskEmailAddress(cleanEmail),
+        sent: true,
+        preferredCourse: resolvedCourse,
+        dob: parsedDob.dob,
+        expiresInSeconds: dispatch.expiresInSeconds,
+        resendCooldownSeconds: dispatch.resendCooldownSeconds,
+      },
+      `Verification code sent to ${cleanEmail}.`
+    );
+  } catch (err) {
+    if (err.statusCode) {
+      return errorResponse(res, err.message, err.statusCode);
+    }
+    next(err);
+  }
+};
+
+// Step 2 of Self-Service Student Registration: verify email OTP, hash password, create Student
+const registerStudent = async (req, res, next) => {
+  try {
+    if (!env.auth.allowStudentSelfSignup) {
+      return errorResponse(
+        res,
+        'Self-service student registration is disabled. Please contact your academy administrator.',
+        statusCodes.FORBIDDEN
+      );
+    }
+
+    const { name, phoneNumber, email, dob, preferredCourse, password, otp } = req.body || {};
+
+    const cleanName = typeof name === 'string' ? name.trim() : '';
+    if (cleanName.length < 2) {
+      return errorResponse(res, 'Full name (at least 2 characters) is required.', statusCodes.BAD_REQUEST);
+    }
+
+    const cleanPhone = String(phoneNumber || '').trim();
+    const canonicalPhone = normalizeCanonicalPhone(cleanPhone);
+    if (!canonicalPhone || canonicalPhone.length < 10) {
+      return errorResponse(res, 'Please enter a valid 10-digit mobile number.', statusCodes.BAD_REQUEST);
+    }
+
+    const cleanEmail = String(email || '').trim().toLowerCase();
+    if (!cleanEmail || !EMAIL_PATTERN.test(cleanEmail)) {
+      return errorResponse(res, 'Please enter a valid email address.', statusCodes.BAD_REQUEST);
+    }
+
+    const parsedDob = parseDobAndAge(dob);
+    const resolvedCourse = await resolveAvailableCourse(preferredCourse);
+    const validPassword = validatePasswordInput(password, 'Password');
+
+    const conflict = await checkStudentRegistrationConflicts({ cleanPhone, cleanEmail });
+    if (conflict) {
+      return errorResponse(res, conflict.message, conflict.status);
+    }
+
+    await otpService.verifyEmailOtpChallenge({
+      email: cleanEmail,
+      purpose: 'EMAIL_REGISTER',
+      role: 'STUDENT',
+      otp,
+    });
+
+    const passwordHash = await bcrypt.hash(validPassword, 10);
+
+    let student;
+    try {
+      student = await Student.create({
+        name: cleanName,
+        phoneNumber: canonicalPhone.length === 10 ? `+91 ${canonicalPhone}` : cleanPhone,
+        normalizedPhone: canonicalPhone,
+        email: cleanEmail,
+        dob: parsedDob.dob,
+        age: parsedDob.age,
+        preferredCourse: resolvedCourse,
+        // Keep instruments empty until admin admits/enrolls the student so classification places them in New Registrations
+        instruments: [],
+        studentLevel: 'Beginner',
+        enrolledCreditBalance: 0,
+        emailVerified: true,
+        passwordHash,
+        passwordUpdatedAt: new Date(),
+        status: 'Active',
+        isActive: true,
+      });
+    } catch (createErr) {
+      if (createErr && createErr.code === 11000) {
+        return errorResponse(
+          res,
+          'An account with this mobile number or email already exists. Please sign in instead.',
+          statusCodes.CONFLICT
+        );
+      }
+      throw createErr;
+    }
+
+    try {
+      broadcast('members_updated', {
+        source: 'student_register',
+        studentId: String(student._id),
+      });
+    } catch (_) {}
+
+    const tokens = authService.issueSessionTokens(student, 'STUDENT');
+
+    return successResponse(
+      res,
+      {
+        accessToken: tokens.accessToken,
+        refreshToken: tokens.refreshToken,
+        user: sanitizeAuthUser(student),
+        role: tokens.role,
+        isNewUser: true,
+        requiresProfileCompletion: false,
+      },
+      'Account created and verified successfully.',
+      statusCodes.CREATED
+    );
+  } catch (err) {
+    if (err.statusCode) {
+      return errorResponse(res, err.message, err.statusCode);
+    }
+    next(err);
+  }
+};
+
+// Request Email OTP for Login using Phone OR Email (sends OTP to account's registered email)
+const requestEmailLoginOtp = async (req, res, next) => {
+  try {
+    const { identifier, role } = req.body || {};
+    const cleanIdentifier = String(identifier || '').trim();
+    if (!cleanIdentifier) {
+      return errorResponse(res, 'Please enter your mobile number or email address.', statusCodes.BAD_REQUEST);
+    }
+
+    const targetRole = parseLoginRole(role);
+    if (!targetRole) {
+      return errorResponse(res, 'Invalid login role. Must be STUDENT or TEACHER.', statusCodes.BAD_REQUEST);
+    }
+
+    const accountInfo = await findAccountByIdentifier(cleanIdentifier, targetRole);
+    if (!accountInfo || !accountInfo.account) {
+      return errorResponse(
+        res,
+        targetRole === 'TEACHER'
+          ? 'No faculty account matches this phone number or email. Please contact your academy administrator.'
+          : 'No student account matches this phone number or email. Please check your details or create a new account.',
+        statusCodes.NOT_FOUND
+      );
+    }
+
+    const activeCheck = isAccountActive(accountInfo.account);
+    if (!activeCheck.active) {
+      return errorResponse(res, activeCheck.reason, statusCodes.FORBIDDEN);
+    }
+
+    const accountEmail = String(accountInfo.account.email || '').trim().toLowerCase();
+    if (!accountEmail || !EMAIL_PATTERN.test(accountEmail)) {
+      return errorResponse(
+        res,
+        'No registered email address was found for this account. Please sign in with Mobile OTP or contact your academy administrator.',
+        statusCodes.BAD_REQUEST
+      );
+    }
+
+    const dispatch = await otpService.issueAndSendEmailOtp({
+      email: accountEmail,
+      purpose: 'EMAIL_LOGIN',
+      role: targetRole,
+      recipientName: accountInfo.account.name || 'Learner',
+      accountId: accountInfo.account._id,
+    });
+
+    return successResponse(
+      res,
+      {
+        identifier: cleanIdentifier,
+        destinationMasked: maskEmailAddress(accountEmail),
+        sent: true,
+        expiresInSeconds: dispatch.expiresInSeconds,
+        resendCooldownSeconds: dispatch.resendCooldownSeconds,
+      },
+      `Verification code sent to ${maskEmailAddress(accountEmail)}.`
+    );
+  } catch (err) {
+    if (err.statusCode) {
+      return errorResponse(res, err.message, err.statusCode);
+    }
+    next(err);
+  }
+};
+
+// Verify Email OTP Login (using Phone OR Email + 6-digit OTP)
+const verifyEmailLoginOtp = async (req, res, next) => {
+  try {
+    const { identifier, otp, role } = req.body || {};
+    const cleanIdentifier = String(identifier || '').trim();
+    if (!cleanIdentifier || !otp) {
+      return errorResponse(res, 'Phone or email and verification code are required.', statusCodes.BAD_REQUEST);
+    }
+
+    const targetRole = parseLoginRole(role);
+    if (!targetRole) {
+      return errorResponse(res, 'Invalid login role. Must be STUDENT or TEACHER.', statusCodes.BAD_REQUEST);
+    }
+
+    const accountInfo = await findAccountByIdentifier(cleanIdentifier, targetRole);
+    if (!accountInfo || !accountInfo.account) {
+      return errorResponse(res, 'Account not found for the supplied phone or email.', statusCodes.NOT_FOUND);
+    }
+
+    const activeCheck = isAccountActive(accountInfo.account);
+    if (!activeCheck.active) {
+      return errorResponse(res, activeCheck.reason, statusCodes.FORBIDDEN);
+    }
+
+    const accountEmail = String(accountInfo.account.email || '').trim().toLowerCase();
+    if (!accountEmail || !EMAIL_PATTERN.test(accountEmail)) {
+      return errorResponse(
+        res,
+        'No registered email address found on this account.',
+        statusCodes.BAD_REQUEST
+      );
+    }
+
+    await otpService.verifyEmailOtpChallenge({
+      email: accountEmail,
+      purpose: 'EMAIL_LOGIN',
+      role: targetRole,
+      otp,
+    });
+
+    const user = accountInfo.account;
+    user.emailVerified = true;
+    user.lastSeenAt = new Date();
+    await user.save().catch(() => {});
+
+    const tokens = authService.issueSessionTokens(user, targetRole);
+
+    return successResponse(
+      res,
+      {
+        accessToken: tokens.accessToken,
+        refreshToken: tokens.refreshToken,
+        user: sanitizeAuthUser(user),
+        role: tokens.role,
+        isNewUser: false,
+        requiresProfileCompletion: false,
+      },
+      'Signed in successfully.'
+    );
+  } catch (err) {
+    if (err.statusCode) {
+      return errorResponse(res, err.message, err.statusCode);
+    }
+    next(err);
+  }
+};
+
+// Login with Phone OR Email + Password
+const loginWithPassword = async (req, res, next) => {
+  try {
+    const { identifier, password, role } = req.body || {};
+    const cleanIdentifier = String(identifier || '').trim();
+    const rawPassword = typeof password === 'string' ? password : '';
+
+    if (!cleanIdentifier || !rawPassword) {
+      return errorResponse(res, 'Phone or email and password are required.', statusCodes.BAD_REQUEST);
+    }
+
+    const targetRole = parseLoginRole(role);
+    if (!targetRole) {
+      return errorResponse(res, 'Invalid login role. Must be STUDENT or TEACHER.', statusCodes.BAD_REQUEST);
+    }
+
+    const accountInfo = await findAccountByIdentifier(cleanIdentifier, targetRole, {
+      select: '+passwordHash',
+    });
+
+    if (!accountInfo || !accountInfo.account) {
+      return errorResponse(
+        res,
+        'Invalid credentials. Please check your phone number / email and password.',
+        statusCodes.UNAUTHORIZED
+      );
+    }
+
+    const activeCheck = isAccountActive(accountInfo.account);
+    if (!activeCheck.active) {
+      return errorResponse(res, activeCheck.reason, statusCodes.FORBIDDEN);
+    }
+
+    const user = accountInfo.account;
+    if (!user.passwordHash) {
+      return errorResponse(
+        res,
+        'No password has been set on this account yet. Sign in with Email OTP or tap "Forgot Password" to create one.',
+        statusCodes.BAD_REQUEST
+      );
+    }
+
+    const isMatch = await bcrypt.compare(rawPassword, user.passwordHash);
+    if (!isMatch) {
+      return errorResponse(
+        res,
+        'Incorrect password. Please try again or use Forgot Password.',
+        statusCodes.UNAUTHORIZED
+      );
+    }
+
+    user.lastSeenAt = new Date();
+    await user.save().catch(() => {});
+
+    const tokens = authService.issueSessionTokens(user, targetRole);
+
+    return successResponse(
+      res,
+      {
+        accessToken: tokens.accessToken,
+        refreshToken: tokens.refreshToken,
+        user: sanitizeAuthUser(user),
+        role: tokens.role,
+        isNewUser: false,
+        requiresProfileCompletion: false,
+      },
+      'Signed in successfully.'
+    );
+  } catch (err) {
+    if (err.statusCode) {
+      return errorResponse(res, err.message, err.statusCode);
+    }
+    next(err);
+  }
+};
+
+// Step 1 of Forgot Password: Request OTP sent to registered Email using Phone OR Email
+const requestForgotPasswordOtp = async (req, res, next) => {
+  try {
+    const { identifier, role } = req.body || {};
+    const cleanIdentifier = String(identifier || '').trim();
+    if (!cleanIdentifier) {
+      return errorResponse(res, 'Please enter your registered mobile number or email address.', statusCodes.BAD_REQUEST);
+    }
+
+    const targetRole = parseLoginRole(role);
+    if (!targetRole) {
+      return errorResponse(res, 'Invalid role. Must be STUDENT or TEACHER.', statusCodes.BAD_REQUEST);
+    }
+
+    const accountInfo = await findAccountByIdentifier(cleanIdentifier, targetRole);
+    if (!accountInfo || !accountInfo.account) {
+      return errorResponse(
+        res,
+        'No account found matching this mobile number or email address.',
+        statusCodes.NOT_FOUND
+      );
+    }
+
+    const activeCheck = isAccountActive(accountInfo.account);
+    if (!activeCheck.active) {
+      return errorResponse(res, activeCheck.reason, statusCodes.FORBIDDEN);
+    }
+
+    const accountEmail = String(accountInfo.account.email || '').trim().toLowerCase();
+    if (!accountEmail || !EMAIL_PATTERN.test(accountEmail)) {
+      return errorResponse(
+        res,
+        'No registered email address is linked to this account. Please contact your academy administrator for password assistance.',
+        statusCodes.BAD_REQUEST
+      );
+    }
+
+    const dispatch = await otpService.issueAndSendEmailOtp({
+      email: accountEmail,
+      purpose: 'PASSWORD_RESET',
+      role: targetRole,
+      recipientName: accountInfo.account.name || 'Learner',
+      accountId: accountInfo.account._id,
+    });
+
+    return successResponse(
+      res,
+      {
+        identifier: cleanIdentifier,
+        destinationMasked: maskEmailAddress(accountEmail),
+        sent: true,
+        expiresInSeconds: dispatch.expiresInSeconds,
+        resendCooldownSeconds: dispatch.resendCooldownSeconds,
+      },
+      `Password reset OTP sent to ${maskEmailAddress(accountEmail)}.`
+    );
+  } catch (err) {
+    if (err.statusCode) {
+      return errorResponse(res, err.message, err.statusCode);
+    }
+    next(err);
+  }
+};
+
+// Step 2 of Forgot Password: Verify Email OTP and save new password
+const resetPasswordWithOtp = async (req, res, next) => {
+  try {
+    const { identifier, otp, newPassword, role } = req.body || {};
+    const cleanIdentifier = String(identifier || '').trim();
+    if (!cleanIdentifier || !otp || !newPassword) {
+      return errorResponse(
+        res,
+        'Phone or email, verification OTP, and new password are required.',
+        statusCodes.BAD_REQUEST
+      );
+    }
+
+    const targetRole = parseLoginRole(role);
+    if (!targetRole) {
+      return errorResponse(res, 'Invalid role. Must be STUDENT or TEACHER.', statusCodes.BAD_REQUEST);
+    }
+
+    const validPassword = validatePasswordInput(newPassword, 'New password');
+
+    const accountInfo = await findAccountByIdentifier(cleanIdentifier, targetRole);
+    if (!accountInfo || !accountInfo.account) {
+      return errorResponse(
+        res,
+        'No account found matching this mobile number or email address.',
+        statusCodes.NOT_FOUND
+      );
+    }
+
+    const activeCheck = isAccountActive(accountInfo.account);
+    if (!activeCheck.active) {
+      return errorResponse(res, activeCheck.reason, statusCodes.FORBIDDEN);
+    }
+
+    const accountEmail = String(accountInfo.account.email || '').trim().toLowerCase();
+    if (!accountEmail || !EMAIL_PATTERN.test(accountEmail)) {
+      return errorResponse(
+        res,
+        'No registered email address is linked to this account.',
+        statusCodes.BAD_REQUEST
+      );
+    }
+
+    await otpService.verifyEmailOtpChallenge({
+      email: accountEmail,
+      purpose: 'PASSWORD_RESET',
+      role: targetRole,
+      otp,
+    });
+
+    const passwordHash = await bcrypt.hash(validPassword, 10);
+    const now = new Date();
+
+    const user = accountInfo.account;
+    user.passwordHash = passwordHash;
+    user.passwordUpdatedAt = now;
+    user.emailVerified = true;
+    await user.save();
+
+    if (targetRole === 'STUDENT') {
+      await User.updateOne(
+        { _id: user._id, role: 'STUDENT' },
+        { $set: { passwordHash, passwordUpdatedAt: now, emailVerified: true } }
+      ).catch(() => {});
+    }
+
+    return successResponse(
+      res,
+      { reset: true },
+      'Password updated successfully. Please sign in with your new password.'
+    );
+  } catch (err) {
+    if (err.statusCode) {
+      return errorResponse(res, err.message, err.statusCode);
+    }
+    next(err);
+  }
+};
+
 module.exports = {
   requestOtp,
   verifyOtp,
   googleAuth,
   requestTeacherRegistrationOtp,
   registerTeacher,
+  requestStudentRegisterEmailOtp,
+  registerStudent,
+  requestEmailLoginOtp,
+  verifyEmailLoginOtp,
+  loginWithPassword,
+  requestForgotPasswordOtp,
+  resetPasswordWithOtp,
   getMe,
   refreshToken,
   logout,

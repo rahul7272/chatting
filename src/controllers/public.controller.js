@@ -12,7 +12,7 @@ const PACKAGE_ID = 'com.saptaswaracademy.app';
 const SUPPORT_EMAIL = 'saptaswarofficial@gmail.com';
 const SUPPORT_PHONE = '+91 91790 99793';
 
-const renderPageLayout = ({ title, subtitle, activePath, bodyHtml }) => `<!DOCTYPE html>
+const renderPageLayout = ({ title, subtitle, activePath, basePrefix = '', bodyHtml }) => `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
@@ -186,10 +186,10 @@ const renderPageLayout = ({ title, subtitle, activePath, bodyHtml }) => `<!DOCTY
         <div class="brand-sub">${subtitle} • Android Package: <code>${PACKAGE_ID}</code></div>
       </div>
       <nav>
-        <a href="/privacy-policy" class="${activePath === 'privacy' ? 'active' : ''}">Privacy Policy</a>
-        <a href="/terms" class="${activePath === 'terms' ? 'active' : ''}">Terms of Service</a>
-        <a href="/support" class="${activePath === 'support' ? 'active' : ''}">Help &amp; Support</a>
-        <a href="/delete-account" class="${activePath === 'delete' ? 'active' : ''}">Delete Account</a>
+        <a href="${basePrefix}/privacy-policy" class="${activePath === 'privacy' ? 'active' : ''}">Privacy Policy</a>
+        <a href="${basePrefix}/terms" class="${activePath === 'terms' ? 'active' : ''}">Terms of Service</a>
+        <a href="${basePrefix}/support" class="${activePath === 'support' ? 'active' : ''}">Help &amp; Support</a>
+        <a href="${basePrefix}/delete-account" class="${activePath === 'delete' ? 'active' : ''}">Delete Account</a>
       </nav>
     </div>
   </header>
@@ -203,12 +203,14 @@ const renderPageLayout = ({ title, subtitle, activePath, bodyHtml }) => `<!DOCTY
 </html>`;
 
 const getPrivacyPolicyPage = (req, res) => {
+  const basePrefix = req.baseUrl === '/api/v1/public' ? '/api/v1/public' : '';
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
   return res.status(200).send(
     renderPageLayout({
       title: 'Privacy Policy',
       subtitle: 'Official Data & Privacy Disclosure',
       activePath: 'privacy',
+      basePrefix,
       bodyHtml: `
       <div class="card">
         <h1>Privacy Policy</h1>
@@ -242,7 +244,7 @@ const getPrivacyPolicyPage = (req, res) => {
         <p>You may permanently delete your account and associated profile, group memberships, credit/rating history, and device tokens at any time:</p>
         <ul>
           <li><strong>In the App:</strong> Open <strong>Settings &rarr; Delete Account</strong> and type <code>DELETE</code> to confirm.</li>
-          <li><strong>On the Web:</strong> Visit our <a href="/delete-account">Account Deletion Portal</a> or email <a href="mailto:${SUPPORT_EMAIL}">${SUPPORT_EMAIL}</a> from your registered email address.</li>
+          <li><strong>On the Web:</strong> Visit our <a href="${basePrefix}/delete-account">Account Deletion Portal</a> or email <a href="mailto:${SUPPORT_EMAIL}">${SUPPORT_EMAIL}</a> from your registered email address.</li>
         </ul>
         <p>Where required by GST/tax law, issued tax invoice numbers and anonymized ledger amounts may be retained without personal phone or email details.</p>
 
@@ -255,12 +257,14 @@ const getPrivacyPolicyPage = (req, res) => {
 };
 
 const getTermsPage = (req, res) => {
+  const basePrefix = req.baseUrl === '/api/v1/public' ? '/api/v1/public' : '';
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
   return res.status(200).send(
     renderPageLayout({
       title: 'Terms of Service',
       subtitle: 'Academy Usage Terms & Code of Conduct',
       activePath: 'terms',
+      basePrefix,
       bodyHtml: `
       <div class="card">
         <h1>Terms of Service</h1>
@@ -282,19 +286,21 @@ const getTermsPage = (req, res) => {
           <li>Administrators may mute, pause batches, or deactivate accounts that violate academy conduct guidelines.</li>
         </ul>
         <h2>4. Support &amp; Termination</h2>
-        <p>You may delete your account at any time via <strong>Settings &rarr; Delete Account</strong> or <a href="/delete-account">/delete-account</a>. Questions? Reach us at <a href="mailto:${SUPPORT_EMAIL}">${SUPPORT_EMAIL}</a>.</p>
+        <p>You may delete your account at any time via <strong>Settings &rarr; Delete Account</strong> or <a href="${basePrefix}/delete-account">${basePrefix}/delete-account</a>. Questions? Reach us at <a href="mailto:${SUPPORT_EMAIL}">${SUPPORT_EMAIL}</a>.</p>
       </div>`,
     })
   );
 };
 
 const getSupportPage = (req, res) => {
+  const basePrefix = req.baseUrl === '/api/v1/public' ? '/api/v1/public' : '';
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
   return res.status(200).send(
     renderPageLayout({
       title: 'Help Center & Support',
       subtitle: 'Student & Faculty Assistance',
       activePath: 'support',
+      basePrefix,
       bodyHtml: `
       <div class="card">
         <h1>Help Center &amp; Support</h1>
@@ -304,7 +310,7 @@ const getSupportPage = (req, res) => {
           <li><strong>How do I join a live class?</strong> Open the <em>Schedule</em> or <em>Batches</em> tab and tap your scheduled class card to launch your batch Google Meet session.</li>
           <li><strong>How do class credits work?</strong> 1 Credit equals 1 scheduled class session. View live balances, attendance deductions, and GST Tax Invoices inside <em>Credits &amp; Bills</em>.</li>
           <li><strong>My faculty account shows pending approval:</strong> New teacher registrations require academy admin verification before login is enabled.</li>
-          <li><strong>How do I delete my account?</strong> Open <strong>Settings &rarr; Delete Account</strong> in the app or submit a request on our <a href="/delete-account">Account Deletion page</a>.</li>
+          <li><strong>How do I delete my account?</strong> Open <strong>Settings &rarr; Delete Account</strong> in the app or submit a request on our <a href="${basePrefix}/delete-account">Account Deletion page</a>.</li>
         </ul>
         <p><a class="btn" href="mailto:${SUPPORT_EMAIL}?subject=Sapta%20Swar%20Academy%20Support">Email Academy Support</a></p>
       </div>`,
@@ -313,12 +319,14 @@ const getSupportPage = (req, res) => {
 };
 
 const getDeleteAccountPage = (req, res) => {
+  const basePrefix = req.baseUrl === '/api/v1/public' ? '/api/v1/public' : '';
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
   return res.status(200).send(
     renderPageLayout({
       title: 'Delete Your Account',
       subtitle: 'Account & Personal Data Deletion Request',
       activePath: 'delete',
+      basePrefix,
       bodyHtml: `
       <div class="card">
         <h1>Delete Account &amp; Personal Data</h1>
@@ -358,7 +366,7 @@ const getDeleteAccountPage = (req, res) => {
         <h2>Option 3: Google Sign-In / Email Deletion Support</h2>
         <p>If you signed in only with Google or no longer have access to your registered phone number, email <a href="mailto:${SUPPORT_EMAIL}?subject=Account%20Deletion%20Request%20-${PACKAGE_ID}&body=Please%20permanently%20delete%20my%20Sapta%20Swar%20Academy%20account%20registered%20with%20email%2Fphone%3A%20">${SUPPORT_EMAIL}</a> from your registered email address and our team will erase your data within 72 hours.</p>
       </div>
-      <script src="/delete-account.js" defer></script>`,
+      <script src="${basePrefix}/delete-account.js" defer></script>`,
     })
   );
 };

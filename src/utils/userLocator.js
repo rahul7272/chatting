@@ -130,13 +130,19 @@ const isAccountActive = (account) => {
   return { active: true };
 };
 
-const findInCollectionPrioritizingPrimary = async (Model, primaryQuery, fallbackQuery) => {
+const findInCollectionPrioritizingPrimary = async (Model, primaryQuery, fallbackQuery, options = {}) => {
+  const applySelect = (query) => {
+    if (options.select && typeof query?.select === 'function') {
+      return query.select(options.select);
+    }
+    return query;
+  };
   if (primaryQuery) {
-    const primaryMatch = await Model.findOne(primaryQuery);
+    const primaryMatch = await applySelect(Model.findOne(primaryQuery));
     if (primaryMatch) return primaryMatch;
   }
   if (fallbackQuery) {
-    return await Model.findOne(fallbackQuery);
+    return await applySelect(Model.findOne(fallbackQuery));
   }
   return null;
 };
@@ -229,7 +235,7 @@ const findAccountById = async (id, options = {}) => {
   return null;
 };
 
-const findAccountByEmail = async (email, role = null) => {
+const findAccountByEmail = async (email, role = null, options = {}) => {
   if (!email) return null;
   const primaryQuery = buildEmailQuery(email, false);
   const altQuery = buildEmailQuery(email, true);
@@ -238,19 +244,29 @@ const findAccountByEmail = async (email, role = null) => {
   const targetRole = role ? role.toUpperCase() : null;
 
   if (targetRole === 'TEACHER') {
-    const teacher = await findInCollectionPrioritizingPrimary(Teacher, primaryQuery, altQuery);
+    const teacher = await findInCollectionPrioritizingPrimary(Teacher, primaryQuery, altQuery, options);
     return teacher ? { account: teacher, type: 'TEACHER', Model: Teacher } : null;
   }
 
   if (targetRole === 'STUDENT') {
-    const student = await findInCollectionPrioritizingPrimary(Student, primaryQuery, altQuery);
-    return student ? { account: student, type: 'STUDENT', Model: Student } : null;
+    const student = await findInCollectionPrioritizingPrimary(Student, primaryQuery, altQuery, options);
+    if (student) return { account: student, type: 'STUDENT', Model: Student };
+    const legacyStudent = await findInCollectionPrioritizingPrimary(
+      User,
+      { role: 'STUDENT', ...primaryQuery },
+      altQuery ? { role: 'STUDENT', ...altQuery } : null,
+      options
+    );
+    return legacyStudent ? { account: legacyStudent, type: 'STUDENT', Model: User } : null;
   }
 
+  const applySelect = (q) =>
+    options.select && typeof q?.select === 'function' ? q.select(options.select) : q;
+
   const [student, teacher, admin] = await Promise.all([
-    findInCollectionPrioritizingPrimary(Student, primaryQuery, altQuery),
-    findInCollectionPrioritizingPrimary(Teacher, primaryQuery, altQuery),
-    Admin.findOne(primaryQuery),
+    findInCollectionPrioritizingPrimary(Student, primaryQuery, altQuery, options),
+    findInCollectionPrioritizingPrimary(Teacher, primaryQuery, altQuery, options),
+    applySelect(Admin.findOne(primaryQuery)),
   ]);
   if (student) return { account: student, type: 'STUDENT', Model: Student };
   if (teacher) return { account: teacher, type: 'TEACHER', Model: Teacher };
@@ -258,7 +274,7 @@ const findAccountByEmail = async (email, role = null) => {
   return null;
 };
 
-const findAccountByPhone = async (phoneNumber, role = null) => {
+const findAccountByPhone = async (phoneNumber, role = null, options = {}) => {
   if (!phoneNumber) return null;
   const primaryQuery = buildPhoneQuery(phoneNumber, false);
   const altQuery = buildPhoneQuery(phoneNumber, true);
@@ -267,24 +283,65 @@ const findAccountByPhone = async (phoneNumber, role = null) => {
   const targetRole = role ? role.toUpperCase() : null;
 
   if (targetRole === 'TEACHER') {
-    const teacher = await findInCollectionPrioritizingPrimary(Teacher, primaryQuery, altQuery);
+    const teacher = await findInCollectionPrioritizingPrimary(Teacher, primaryQuery, altQuery, options);
     return teacher ? { account: teacher, type: 'TEACHER', Model: Teacher } : null;
   }
 
   if (targetRole === 'STUDENT') {
-    const student = await findInCollectionPrioritizingPrimary(Student, primaryQuery, altQuery);
-    return student ? { account: student, type: 'STUDENT', Model: Student } : null;
+    const student = await findInCollectionPrioritizingPrimary(Student, primaryQuery, altQuery, options);
+    if (student) return { account: student, type: 'STUDENT', Model: Student };
+    const legacyStudent = await findInCollectionPrioritizingPrimary(
+      User,
+      { role: 'STUDENT', ...primaryQuery },
+      altQuery ? { role: 'STUDENT', ...altQuery } : null,
+      options
+    );
+    return legacyStudent ? { account: legacyStudent, type: 'STUDENT', Model: User } : null;
   }
 
+  const applySelect = (q) =>
+    options.select && typeof q?.select === 'function' ? q.select(options.select) : q;
+
   const [student, teacher, admin] = await Promise.all([
-    findInCollectionPrioritizingPrimary(Student, primaryQuery, altQuery),
-    findInCollectionPrioritizingPrimary(Teacher, primaryQuery, altQuery),
-    Admin.findOne(primaryQuery),
+    findInCollectionPrioritizingPrimary(Student, primaryQuery, altQuery, options),
+    findInCollectionPrioritizingPrimary(Teacher, primaryQuery, altQuery, options),
+    applySelect(Admin.findOne(primaryQuery)),
   ]);
   if (student) return { account: student, type: 'STUDENT', Model: Student };
   if (teacher) return { account: teacher, type: 'TEACHER', Model: Teacher };
   if (admin) return { account: admin, type: admin.role || 'ADMIN', Model: Admin };
   return null;
+};
+
+/**
+ * Resolves an account by either email address or mobile number.
+ */
+const findAccountByIdentifier = async (identifier, role = null, options = {}) => {
+  const clean = String(identifier || '').trim();
+  if (!clean) return null;
+  if (clean.includes('@')) {
+    return findAccountByEmail(clean.toLowerCase(), role, options);
+  }
+  const canonical = normalizeCanonicalPhone(clean);
+  if (!canonical || canonical.length < 10) {
+    return null;
+  }
+  return findAccountByPhone(clean, role, options);
+};
+
+/**
+ * Masks an email address for UI confirmation hints (e.g. r******4@gmail.com).
+ */
+const maskEmailAddress = (email) => {
+  const clean = String(email || '').trim().toLowerCase();
+  const atIndex = clean.indexOf('@');
+  if (atIndex <= 0) return '';
+  const local = clean.slice(0, atIndex);
+  const domain = clean.slice(atIndex);
+  if (local.length === 1) return `${local}*${domain}`;
+  if (local.length === 2) return `${local[0]}*${domain}`;
+  const stars = '*'.repeat(Math.min(6, local.length - 2));
+  return `${local[0]}${stars}${local[local.length - 1]}${domain}`;
 };
 
 module.exports = {
@@ -294,6 +351,8 @@ module.exports = {
   findAccountById,
   findAccountByEmail,
   findAccountByPhone,
+  findAccountByIdentifier,
+  maskEmailAddress,
   buildPhoneQuery,
   buildEmailQuery,
   isAccountActive,

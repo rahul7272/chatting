@@ -134,6 +134,29 @@ const UserSchema = new mongoose.Schema(
       type: String,
       default: '',
     },
+    dob: {
+      type: String,
+      default: null,
+      trim: true,
+    },
+    preferredCourse: {
+      type: String,
+      default: '',
+      trim: true,
+    },
+    emailVerified: {
+      type: Boolean,
+      default: false,
+    },
+    passwordHash: {
+      type: String,
+      default: null,
+      select: false,
+    },
+    passwordUpdatedAt: {
+      type: Date,
+      default: null,
+    },
     chatLabels: {
       type: [
         {

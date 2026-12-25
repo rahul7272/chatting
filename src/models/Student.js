@@ -185,6 +185,25 @@ const StudentSchema = new mongoose.Schema(
       type: Date,
       default: Date.now,
     },
+    // Self-signup selected course interest (does not mark student as enrolled until admission)
+    preferredCourse: {
+      type: String,
+      default: '',
+      trim: true,
+    },
+    emailVerified: {
+      type: Boolean,
+      default: false,
+    },
+    passwordHash: {
+      type: String,
+      default: null,
+      select: false,
+    },
+    passwordUpdatedAt: {
+      type: Date,
+      default: null,
+    },
     notes: {
       type: String,
       default: '',

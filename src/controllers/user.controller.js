@@ -1191,12 +1191,12 @@ const loadStudentManagementContext = async ({ admissionWindowDays = DEFAULT_ADMI
   ] = await Promise.all([
     Student.find({})
       .select(
-        'name phoneNumber normalizedPhone email alternativePhone alternativeEmail enrollmentNo admissionDate instruments studentLevel fee frequencyRate packageClasses enrolledCreditBalance batchName status isActive avatarUrl avatar city state dateOfBirth assignedTeacherName assignedTeachers createdAt updatedAt'
+        'name phoneNumber normalizedPhone email alternativePhoneNumber alternativeEmail enrollmentNo admissionDate instruments preferredCourse emailVerified studentLevel fee frequencyRate packageClasses enrolledCreditBalance batchName status isActive avatarUrl avatar city state dob age assignedTeacherName assignedTeachers createdAt updatedAt'
       )
       .lean(),
     User.find({ role: 'STUDENT' })
       .select(
-        'name phoneNumber normalizedPhone email role instruments enrolledCreditBalance status isActive avatarUrl avatar city state createdAt updatedAt'
+        'name phoneNumber normalizedPhone email role instruments preferredCourse dob emailVerified enrolledCreditBalance status isActive avatarUrl avatar city state createdAt updatedAt'
       )
       .lean(),
     Group.find({})
