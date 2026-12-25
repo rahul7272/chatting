@@ -1,3 +1,4 @@
+const net = require('net');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const Module = require('node:module');
@@ -771,5 +772,98 @@ test('smtpConfigController persists encrypted password, preserves password on bl
     });
     Module._load = originalLoad;
     delete require.cache[ctrlPath];
+  }
+});
+
+test('emailService loads without nodemailer installed and delivers SMTP email via built-in Node client', async () => {
+  const emailSvcPath = require.resolve('../src/services/email.service');
+  const originalLoad = Module._load;
+  delete require.cache[emailSvcPath];
+
+  const transcript = [];
+  let inData = false;
+  let dataBody = '';
+
+  const server = net.createServer((socket) => {
+    socket.write('220 mock.smtp.local ESMTP\r\n');
+    let chunkBuf = '';
+    socket.on('data', (chunk) => {
+      chunkBuf += chunk.toString('utf8');
+      while (chunkBuf.includes('\r\n')) {
+        const idx = chunkBuf.indexOf('\r\n');
+        const line = chunkBuf.slice(0, idx);
+        chunkBuf = chunkBuf.slice(idx + 2);
+        if (inData) {
+          if (line === '.') {
+            inData = false;
+            socket.write('250 2.0.0 OK queued\r\n');
+          } else {
+            dataBody += `${line}\r\n`;
+          }
+          continue;
+        }
+        transcript.push(line);
+        if (line.startsWith('EHLO')) {
+          socket.write('250-mock.smtp.local\r\n250 AUTH LOGIN PLAIN\r\n');
+        } else if (line === 'AUTH LOGIN') {
+          socket.write('334 VXNlcm5hbWU6\r\n');
+        } else if (transcript.filter((l) => l === 'AUTH LOGIN').length === 1 && !line.startsWith('MAIL FROM') && !line.startsWith('RCPT TO') && line !== 'DATA' && line !== 'QUIT') {
+          const authCount = transcript.slice(transcript.lastIndexOf('AUTH LOGIN') + 1).length;
+          socket.write(authCount === 1 ? '334 UGFzc3dvcmQ6\r\n' : '235 2.7.0 Authentication successful\r\n');
+        } else if (line.startsWith('MAIL FROM:') || line.startsWith('RCPT TO:')) {
+          socket.write('250 OK\r\n');
+        } else if (line === 'DATA') {
+          inData = true;
+          socket.write('354 End data with <CR><LF>.<CR><LF>\r\n');
+        } else if (line === 'QUIT') {
+          socket.write('221 Bye\r\n');
+          socket.end();
+        }
+      }
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+
+  Module._load = function (request, parent, isMain) {
+    if (request === 'nodemailer') {
+      const err = new Error("Cannot find module 'nodemailer'");
+      err.code = 'MODULE_NOT_FOUND';
+      throw err;
+    }
+    return originalLoad.call(this, request, parent, isMain);
+  };
+
+  try {
+    const emailService = require(emailSvcPath);
+    const res = await emailService.sendMail({
+      to: 'student@example.com',
+      subject: 'Test Subject',
+      text: 'Hello OTP 123456',
+      html: '<p>Hello OTP <strong>123456</strong></p>',
+      overrideConfig: {
+        enabled: true,
+        host: '127.0.0.1',
+        port,
+        secure: false,
+        username: 'academy@gmail.com',
+        password: 'app-password',
+        fromName: 'Sapta Swar Academy',
+        fromEmail: 'academy@gmail.com',
+      },
+    });
+
+    assert.ok(res.messageId);
+    assert.ok(transcript.includes('MAIL FROM:<academy@gmail.com>'));
+    assert.ok(transcript.includes('RCPT TO:<student@example.com>'));
+    assert.ok(dataBody.includes('Subject: Test Subject'));
+    assert.ok(
+      dataBody.includes(Buffer.from('Hello OTP 123456', 'utf8').toString('base64'))
+    );
+  } finally {
+    Module._load = originalLoad;
+    delete require.cache[emailSvcPath];
+    await new Promise((resolve) => server.close(resolve));
   }
 });

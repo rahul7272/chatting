@@ -1,4 +1,6 @@
-const nodemailer = require('nodemailer');
+const net = require('net');
+const tls = require('tls');
+const crypto = require('crypto');
 const mongoose = require('mongoose');
 const env = require('../config/env');
 const SmtpConfig = require('../models/SmtpConfig');
@@ -7,6 +9,17 @@ const statusCodes = require('../constants/statusCodes');
 
 let cachedTransporter = null;
 let cachedSignature = '';
+
+function loadNodemailer() {
+  try {
+    return require('nodemailer');
+  } catch (err) {
+    if (err && err.code === 'MODULE_NOT_FOUND') {
+      return null;
+    }
+    throw err;
+  }
+}
 
 function invalidateTransporterCache() {
   if (cachedTransporter && typeof cachedTransporter.close === 'function') {
@@ -108,7 +121,7 @@ async function resolveRuntimeSmtpConfig() {
   return { source: 'unconfigured', enabled: false };
 }
 
-function getOrCreateTransporter(cfg) {
+function getOrCreateTransporter(nodemailer, cfg) {
   const sig = buildConfigSignature(cfg);
   if (cachedTransporter && cachedSignature === sig) {
     return cachedTransporter;
@@ -130,7 +143,7 @@ function getOrCreateTransporter(cfg) {
   return cachedTransporter;
 }
 
-function buildFreshTransporter(cfg) {
+function buildFreshTransporter(nodemailer, cfg) {
   return nodemailer.createTransport({
     host: cfg.host,
     port: Number(cfg.port),
@@ -145,6 +158,246 @@ function buildFreshTransporter(cfg) {
   });
 }
 
+function chunkBase64(text) {
+  const b64 = Buffer.from(String(text || ''), 'utf8').toString('base64');
+  return b64.match(/.{1,76}/g)?.join('\r\n') || '';
+}
+
+function encodeMimeWord(text) {
+  const clean = String(text || '');
+  if (/^[\x20-\x7E]*$/.test(clean)) return clean;
+  return `=?UTF-8?B?${Buffer.from(clean, 'utf8').toString('base64')}?=`;
+}
+
+function createSmtpLineReader(initialSocket) {
+  let socket = initialSocket;
+  let buffer = '';
+  let closed = false;
+  let pendingResolve = null;
+  let pendingReject = null;
+
+  const tryFlushResponse = () => {
+    if (!pendingResolve) return;
+    const rawLines = buffer.split('\n');
+    const completeCount = rawLines.length - 1;
+    if (completeCount <= 0) return;
+
+    let endIdx = -1;
+    let lastCode = 0;
+    const collected = [];
+
+    for (let i = 0; i < completeCount; i++) {
+      const line = rawLines[i].replace(/\r$/, '');
+      collected.push(line);
+      const match = /^(\d{3})([ -])/.exec(line);
+      if (match) {
+        lastCode = Number(match[1]);
+        if (match[2] === ' ') {
+          endIdx = i;
+          break;
+        }
+      } else if (line.length > 0 && /^\d{3}$/.test(line.trim())) {
+        lastCode = Number(line.trim());
+        endIdx = i;
+        break;
+      }
+    }
+
+    if (endIdx !== -1) {
+      let consumedLength = 0;
+      for (let i = 0; i <= endIdx; i++) {
+        consumedLength += rawLines[i].length + 1;
+      }
+      buffer = buffer.slice(consumedLength);
+      const resolve = pendingResolve;
+      pendingResolve = null;
+      pendingReject = null;
+      resolve({ code: lastCode, lines: collected, raw: collected.join('\n') });
+    }
+  };
+
+  const onData = (chunk) => {
+    buffer += chunk.toString('utf8');
+    tryFlushResponse();
+  };
+
+  const onError = (err) => {
+    closed = true;
+    if (pendingReject) {
+      const rej = pendingReject;
+      pendingResolve = null;
+      pendingReject = null;
+      rej(err);
+    }
+  };
+
+  const onClose = () => {
+    closed = true;
+    if (pendingReject) {
+      const rej = pendingReject;
+      pendingResolve = null;
+      pendingReject = null;
+      rej(new Error('SMTP connection closed unexpectedly.'));
+    }
+  };
+
+  const attachSocket = (nextSocket) => {
+    if (socket) {
+      socket.removeListener('data', onData);
+      socket.removeListener('error', onError);
+      socket.removeListener('close', onClose);
+    }
+    socket = nextSocket;
+    buffer = '';
+    closed = false;
+    socket.on('data', onData);
+    socket.on('error', onError);
+    socket.on('close', onClose);
+  };
+
+  attachSocket(initialSocket);
+
+  return {
+    attachSocket,
+    readResponse: () => {
+      if (closed) return Promise.reject(new Error('SMTP socket is closed.'));
+      return new Promise((resolve, reject) => {
+        pendingResolve = resolve;
+        pendingReject = reject;
+        tryFlushResponse();
+      });
+    },
+    sendCommand: async (cmd, expectedCodes) => {
+      if (closed) throw new Error('SMTP socket is closed.');
+      const promise = new Promise((resolve, reject) => {
+        pendingResolve = resolve;
+        pendingReject = reject;
+      });
+      socket.write(`${cmd}\r\n`);
+      const res = await promise;
+      const allowed = Array.isArray(expectedCodes) ? expectedCodes : [expectedCodes];
+      if (!allowed.includes(res.code)) {
+        throw new Error(`SMTP error ${res.code}: ${res.raw}`);
+      }
+      return res;
+    },
+  };
+}
+
+/**
+ * Built-in pure Node.js (net + tls) SMTP sender used automatically if `nodemailer`
+ * has not yet been installed in the runtime node_modules directory.
+ */
+async function sendViaBuiltInSmtp(cfg, { fromHeader, fromAddress, to, subject, text, html, replyTo }) {
+  const host = cfg.host;
+  const port = Number(cfg.port) || 587;
+  const useImplicitTls = Boolean(cfg.secure);
+
+  let socket = await new Promise((resolve, reject) => {
+    const conn = useImplicitTls
+      ? tls.connect({ host, port, servername: host }, () => resolve(conn))
+      : net.connect({ host, port }, () => resolve(conn));
+    conn.setTimeout(15000, () => {
+      conn.destroy(new Error(`SMTP connection timed out after 15s (${host}:${port})`));
+    });
+    conn.once('error', reject);
+  });
+
+  const reader = createSmtpLineReader(socket);
+
+  try {
+    const greeting = await reader.readResponse();
+    if (greeting.code !== 220) {
+      throw new Error(`Unexpected SMTP greeting ${greeting.code}: ${greeting.raw}`);
+    }
+
+    let ehlo = await reader.sendCommand('EHLO saptaswaracademy.com', [250]);
+
+    if (!useImplicitTls && /STARTTLS/i.test(ehlo.raw)) {
+      await reader.sendCommand('STARTTLS', [220]);
+      socket = await new Promise((resolve, reject) => {
+        const upgraded = tls.connect(
+          { socket, servername: host },
+          () => resolve(upgraded)
+        );
+        upgraded.setTimeout(15000, () => {
+          upgraded.destroy(new Error('SMTP TLS handshake timed out.'));
+        });
+        upgraded.once('error', reject);
+      });
+      reader.attachSocket(socket);
+      ehlo = await reader.sendCommand('EHLO saptaswaracademy.com', [250]);
+    }
+
+    const usePlainAuth =
+      !/AUTH[^\r\n]*LOGIN/i.test(ehlo.raw) && /AUTH[^\r\n]*PLAIN/i.test(ehlo.raw);
+
+    if (usePlainAuth) {
+      const token = Buffer.from(`\0${cfg.username}\0${cfg.password}`, 'utf8').toString('base64');
+      await reader.sendCommand(`AUTH PLAIN ${token}`, [235]);
+    } else {
+      await reader.sendCommand('AUTH LOGIN', [334]);
+      await reader.sendCommand(Buffer.from(cfg.username, 'utf8').toString('base64'), [334]);
+      await reader.sendCommand(Buffer.from(cfg.password, 'utf8').toString('base64'), [235]);
+    }
+
+    await reader.sendCommand(`MAIL FROM:<${fromAddress}>`, [250]);
+    await reader.sendCommand(`RCPT TO:<${to}>`, [250, 251]);
+    await reader.sendCommand('DATA', [354]);
+
+    const boundary = `ssa_${crypto.randomBytes(12).toString('hex')}`;
+    const messageId = `<${crypto.randomUUID()}@${fromAddress.split('@')[1] || 'saptaswaracademy.com'}>`;
+    const headers = [
+      `Date: ${new Date().toUTCString()}`,
+      `Message-ID: ${messageId}`,
+      `From: ${fromHeader}`,
+      `To: <${to}>`,
+      ...(replyTo ? [`Reply-To: <${replyTo}>`] : []),
+      `Subject: ${encodeMimeWord(subject)}`,
+      'MIME-Version: 1.0',
+      `Content-Type: multipart/alternative; boundary="${boundary}"`,
+    ];
+
+    const mimeParts = [
+      ...headers,
+      '',
+      `--${boundary}`,
+      'Content-Type: text/plain; charset="utf-8"',
+      'Content-Transfer-Encoding: base64',
+      '',
+      chunkBase64(text || ''),
+      '',
+      `--${boundary}`,
+      'Content-Type: text/html; charset="utf-8"',
+      'Content-Transfer-Encoding: base64',
+      '',
+      chunkBase64(html || text || ''),
+      '',
+      `--${boundary}--`,
+      '.',
+    ].join('\r\n');
+
+    const dataPromise = reader.readResponse();
+    socket.write(`${mimeParts}\r\n`);
+    const dataRes = await dataPromise;
+    if (dataRes.code !== 250) {
+      throw new Error(`SMTP DATA rejected (${dataRes.code}): ${dataRes.raw}`);
+    }
+
+    await reader.sendCommand('QUIT', [221, 250]).catch(() => {});
+
+    return {
+      messageId,
+      accepted: [to],
+    };
+  } finally {
+    try {
+      socket.end();
+      socket.destroy();
+    } catch (_) {}
+  }
+}
+
 async function sendMail({ to, subject, text, html, overrideConfig = null }) {
   const cfg = overrideConfig || (await resolveRuntimeSmtpConfig());
   if (!isUsableSmtpConfig(cfg)) {
@@ -157,12 +410,46 @@ async function sendMail({ to, subject, text, html, overrideConfig = null }) {
     throw err;
   }
 
-  const fromHeader = cfg.fromName
-    ? `"${cfg.fromName.replace(/"/g, '')}" <${cfg.fromEmail || cfg.username}>`
-    : cfg.fromEmail || cfg.username;
+  const cleanAddr = (val) => String(val || '').replace(/[\r\n<>]/g, '').trim();
+  const fromAddress = cleanAddr(cfg.fromEmail || cfg.username);
+  const toAddress = cleanAddr(to);
+  const replyToAddress = cleanAddr(cfg.replyTo);
+  const safeDisplayName = cfg.fromName
+    ? encodeMimeWord(cfg.fromName.replace(/["\r\n]/g, ''))
+    : '';
+  const fromHeader = safeDisplayName
+    ? `"${safeDisplayName}" <${fromAddress}>`
+    : fromAddress;
+
+  const nodemailer = loadNodemailer();
+  if (!nodemailer) {
+    try {
+      const info = await sendViaBuiltInSmtp(cfg, {
+        fromHeader,
+        fromAddress,
+        to: toAddress,
+        subject,
+        text,
+        html,
+        replyTo: replyToAddress,
+      });
+      return {
+        messageId: info.messageId,
+        accepted: info.accepted || [],
+        source: cfg.source || 'override',
+      };
+    } catch (smtpErr) {
+      const wrapped = new Error(`Failed to send email via SMTP: ${smtpErr.message}`);
+      wrapped.statusCode = statusCodes.SERVICE_UNAVAILABLE;
+      wrapped.cause = smtpErr;
+      throw wrapped;
+    }
+  }
 
   const mailOptions = {
-    from: fromHeader,
+    from: cfg.fromName
+      ? `"${cfg.fromName.replace(/"/g, '')}" <${fromAddress}>`
+      : fromAddress,
     to,
     subject,
     text,
@@ -173,8 +460,8 @@ async function sendMail({ to, subject, text, html, overrideConfig = null }) {
   }
 
   const transporter = overrideConfig
-    ? buildFreshTransporter(cfg)
-    : getOrCreateTransporter(cfg);
+    ? buildFreshTransporter(nodemailer, cfg)
+    : getOrCreateTransporter(nodemailer, cfg);
 
   try {
     const info = await transporter.sendMail(mailOptions);
