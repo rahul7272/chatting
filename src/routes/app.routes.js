@@ -10,8 +10,16 @@ router.get('/firebase-config', firebaseConfigController.getPublicClientConfig);
  */
 router.get('/version', (req, res) => {
   const currentClientVersion = req.query.version || '1.0.0';
+  const requestedPlatform = String(req.query.platform || '').trim().toLowerCase();
   const minSupportedVersion = process.env.MIN_SUPPORTED_VERSION || '1.0.0';
   const latestVersion = process.env.LATEST_APP_VERSION || '1.2.0';
+
+  const androidStoreUrl =
+    process.env.APP_STORE_URL ||
+    'https://play.google.com/store/apps/details?id=com.saptaswaracademy.app';
+  const iosStoreUrl =
+    process.env.IOS_APP_STORE_URL ||
+    'https://apps.apple.com/search?term=Sapta+Swar+Academy';
 
   // Compare semantic versions
   const isOutdated = compareSemVer(currentClientVersion, minSupportedVersion) < 0;
@@ -22,9 +30,9 @@ router.get('/version', (req, res) => {
       minSupportedVersion,
       latestVersion,
       forceUpdate: isOutdated,
-      storeUrl:
-        process.env.APP_STORE_URL ||
-        'https://play.google.com/store/apps/details?id=com.saptaswaracademy.app',
+      storeUrl: requestedPlatform === 'ios' ? iosStoreUrl : androidStoreUrl,
+      androidStoreUrl,
+      iosStoreUrl,
       releaseNotes: [
         'Critical backend security and session token protocols.',
         'Real-time classroom Google Meet integration & waiting queue.',

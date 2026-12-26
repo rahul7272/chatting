@@ -28,6 +28,7 @@ const PlatformAppSchema = new mongoose.Schema(
     packageName: { type: String, default: '', trim: true },
     registeredSha1s: { type: [String], default: [] },
     bundleId: { type: String, default: '', trim: true },
+    clientId: { type: String, default: '', trim: true },
     authDomain: { type: String, default: '', trim: true },
     measurementId: { type: String, default: '', trim: true },
   },
@@ -106,7 +107,7 @@ FirebaseConfigSchema.statics.toSafeAdminJson = function (doc) {
         authDomain: '',
         webClientId: '',
         android: { apiKey: '', appId: '', packageName: '', registeredSha1s: [] },
-        ios: { apiKey: '', appId: '', bundleId: '' },
+        ios: { apiKey: '', appId: '', bundleId: '', clientId: '' },
         web: { apiKey: '', appId: '', authDomain: '', measurementId: '' },
       },
       updatedBy: '',
@@ -150,6 +151,7 @@ FirebaseConfigSchema.statics.toSafeAdminJson = function (doc) {
         apiKey: cc.ios?.apiKey || '',
         appId: cc.ios?.appId || '',
         bundleId: cc.ios?.bundleId || '',
+        clientId: cc.ios?.clientId || '',
       },
       web: {
         apiKey: cc.web?.apiKey || '',
@@ -196,6 +198,7 @@ FirebaseConfigSchema.statics.toPublicClientJson = function (doc) {
         apiKey: cc.ios?.apiKey || '',
         appId: cc.ios?.appId || '',
         bundleId: cc.ios?.bundleId || '',
+        clientId: cc.ios?.clientId || '',
       },
       web: {
         apiKey: cc.web?.apiKey || '',

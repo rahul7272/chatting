@@ -168,6 +168,7 @@ const updateAdminFirebaseConfig = async (req, res, next) => {
         apiKey: (incomingCc.ios?.apiKey ?? (isProjectSwitch ? '' : existingCc.ios?.apiKey) ?? '').trim(),
         appId: (incomingCc.ios?.appId ?? (isProjectSwitch ? '' : existingCc.ios?.appId) ?? '').trim(),
         bundleId: (incomingCc.ios?.bundleId ?? existingCc.ios?.bundleId ?? '').trim(),
+        clientId: (incomingCc.ios?.clientId ?? (isProjectSwitch ? '' : existingCc.ios?.clientId) ?? '').trim(),
       },
       web: {
         apiKey: (incomingCc.web?.apiKey ?? (isProjectSwitch ? '' : existingCc.web?.apiKey) ?? '').trim(),

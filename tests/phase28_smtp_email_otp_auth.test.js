@@ -867,3 +867,141 @@ test('emailService loads without nodemailer installed and delivers SMTP email vi
     await new Promise((resolve) => server.close(resolve));
   }
 });
+
+test('teacherController hashes password on create/update without leaking passwordHash and preserves hash on partial update', async () => {
+  const teacherCtrlPath = require.resolve('../src/controllers/teacher.controller');
+  const originalLoad = Module._load;
+  delete require.cache[teacherCtrlPath];
+
+  const teacherDocs = [];
+  const fakeTeacherModel = {
+    async create(doc) {
+      const created = {
+        _id: `67000000000000000000030${teacherDocs.length + 1}`,
+        ...doc,
+        toObject() {
+          return { ...this };
+        },
+      };
+      teacherDocs.push(created);
+      return created;
+    },
+    async findByIdAndUpdate(id, update) {
+      const idx = teacherDocs.findIndex((t) => t._id === id);
+      if (idx < 0) return null;
+      teacherDocs[idx] = {
+        ...teacherDocs[idx],
+        ...update,
+        toObject() {
+          return { ...this };
+        },
+      };
+      return teacherDocs[idx];
+    },
+  };
+
+  Module._load = function (request, parent, isMain) {
+    if (parent && parent.filename === teacherCtrlPath) {
+      if (request === '../models/Teacher') return fakeTeacherModel;
+      if (request === '../services/payout.service') {
+        return {
+          hasExplicitNumber: (v) =>
+            v !== undefined && v !== null && String(v).trim() !== '' && Number.isFinite(Number(v)),
+          recalculatePendingForTeacher: async () => ({ updatedCount: 0 }),
+        };
+      }
+      if (request === '../services/accountDeletion.service') {
+        return { deleteAccountWithCleanup: async () => ({}) };
+      }
+    }
+    return originalLoad.call(this, request, parent, isMain);
+  };
+
+  try {
+    const teacherCtrl = require(teacherCtrlPath);
+
+    // 1. Short password rejected cleanly
+    const resShort = createMockRes();
+    await teacherCtrl.createTeacher(
+      {
+        body: {
+          name: 'Guru Short',
+          phoneNumber: '9876500001',
+          email: 'short@academy.com',
+          password: '123',
+        },
+      },
+      resShort,
+      (e) => {
+        throw e;
+      }
+    );
+    assert.equal(resShort.statusCode, 400);
+
+    // 2. Valid createTeacher hashes password, sets hasPassword: true, strips passwordHash
+    const resCreate = createMockRes();
+    await teacherCtrl.createTeacher(
+      {
+        body: {
+          name: 'Pt. Mohan Lal',
+          phoneNumber: '9876500002',
+          email: 'mohan.guru@academy.com',
+          password: 'SwarTeacher2026!',
+        },
+      },
+      resCreate,
+      (e) => {
+        throw e;
+      }
+    );
+    assert.equal(resCreate.statusCode, 201);
+    assert.equal(resCreate.payload.data.teacher.hasPassword, true);
+    assert.equal(resCreate.payload.data.teacher.passwordHash, undefined);
+    assert.equal(
+      await bcrypt.compare('SwarTeacher2026!', teacherDocs[0].passwordHash),
+      true
+    );
+
+    // 3. Partial update without password keeps original passwordHash intact
+    const resPartial = createMockRes();
+    await teacherCtrl.updateTeacher(
+      {
+        params: { id: teacherDocs[0]._id },
+        body: { name: 'Pt. Mohan Lal Ji' },
+      },
+      resPartial,
+      (e) => {
+        throw e;
+      }
+    );
+    assert.equal(resPartial.statusCode, 200);
+    assert.equal(resPartial.payload.data.teacher.hasPassword, true);
+    assert.equal(resPartial.payload.data.teacher.passwordHash, undefined);
+    assert.equal(
+      await bcrypt.compare('SwarTeacher2026!', teacherDocs[0].passwordHash),
+      true
+    );
+
+    // 4. Update with new password rotates passwordHash cleanly
+    const resRotate = createMockRes();
+    await teacherCtrl.updateTeacher(
+      {
+        params: { id: teacherDocs[0]._id },
+        body: { password: 'NewTeacherPass99!' },
+      },
+      resRotate,
+      (e) => {
+        throw e;
+      }
+    );
+    assert.equal(resRotate.statusCode, 200);
+    assert.equal(resRotate.payload.data.teacher.passwordHash, undefined);
+    assert.equal(
+      await bcrypt.compare('NewTeacherPass99!', teacherDocs[0].passwordHash),
+      true
+    );
+  } finally {
+    Module._load = originalLoad;
+    delete require.cache[teacherCtrlPath];
+  }
+});

@@ -1,11 +1,38 @@
 const path = require('path');
 const fs = require('fs');
+const bcrypt = require('bcryptjs');
 const Teacher = require('../models/Teacher');
 const payoutService = require('../services/payout.service');
 const { deleteAccountWithCleanup } = require('../services/accountDeletion.service');
 const { normalizeCanonicalPhone } = require('../utils/userLocator');
 const { successResponse, errorResponse } = require('../utils/response');
 const statusCodes = require('../constants/statusCodes');
+
+const sanitizeTeacherRecord = (doc) => {
+  if (!doc) return doc;
+  const plain = typeof doc.toObject === 'function' ? doc.toObject() : { ...doc };
+  const hasPassword = Boolean(plain.passwordHash || plain.passwordUpdatedAt);
+  delete plain.passwordHash;
+  return {
+    ...plain,
+    hasPassword,
+  };
+};
+
+const hashValidatedTeacherPassword = async (rawPassword) => {
+  const pwd = typeof rawPassword === 'string' ? rawPassword : '';
+  if (pwd.length < 8 || pwd.trim().length < 8) {
+    const err = new Error('Teacher login password must be at least 8 characters long.');
+    err.statusCode = statusCodes.BAD_REQUEST;
+    throw err;
+  }
+  if (pwd.length > 128) {
+    const err = new Error('Teacher login password must be 128 characters or fewer.');
+    err.statusCode = statusCodes.BAD_REQUEST;
+    throw err;
+  }
+  return bcrypt.hash(pwd, 10);
+};
 
 const SEED_TEACHERS = [
   {
@@ -125,10 +152,9 @@ const listTeachers = async (req, res, next) => {
       Teacher.countDocuments(filter),
     ]);
 
-    let sanitizedTeachers = teachers;
+    let sanitizedTeachers = teachers.map((t) => sanitizeTeacherRecord(t));
     if (!isAdmin) {
-      sanitizedTeachers = teachers.map((t) => {
-        const obj = { ...t };
+      sanitizedTeachers = sanitizedTeachers.map((obj) => {
         delete obj.hourlyOrClassRate;
         delete obj.commissionPercentage;
         delete obj.payoutType;
@@ -136,6 +162,7 @@ const listTeachers = async (req, res, next) => {
         delete obj.alternativePhoneNumber;
         delete obj.alternativeEmail;
         delete obj.bankDetails;
+        delete obj.hasPassword;
         return obj;
       });
     }
@@ -170,9 +197,9 @@ const getTeacherById = async (req, res, next) => {
       return errorResponse(res, 'Teacher not found.', statusCodes.NOT_FOUND);
     }
 
-    let sanitizedTeacher = teacher;
+    let sanitizedTeacher = sanitizeTeacherRecord(teacher);
     if (!isAdmin) {
-      const obj = { ...teacher };
+      const obj = { ...sanitizedTeacher };
       delete obj.hourlyOrClassRate;
       delete obj.commissionPercentage;
       delete obj.payoutType;
@@ -180,6 +207,7 @@ const getTeacherById = async (req, res, next) => {
       delete obj.alternativePhoneNumber;
       delete obj.alternativeEmail;
       delete obj.bankDetails;
+      delete obj.hasPassword;
       sanitizedTeacher = obj;
     }
 
@@ -212,10 +240,18 @@ const createTeacher = async (req, res, next) => {
       assignedBatches,
       notes,
       joiningDate,
+      password,
     } = req.body;
 
     if (!name || !name.trim()) {
       return errorResponse(res, 'Teacher Full Name is required.', statusCodes.BAD_REQUEST);
+    }
+
+    let passwordHash = null;
+    let passwordUpdatedAt = null;
+    if (typeof password === 'string' && password.length > 0) {
+      passwordHash = await hashValidatedTeacherPassword(password);
+      passwordUpdatedAt = new Date();
     }
 
     const parsedInstruments = Array.isArray(instruments)
@@ -245,31 +281,54 @@ const createTeacher = async (req, res, next) => {
           : 500
         : 0;
 
-    const teacher = await Teacher.create({
-      name: name.trim(),
-      avatarUrl: avatarUrl ? avatarUrl.trim() : '',
-      phoneNumber: phoneNumber && phoneNumber.trim() ? phoneNumber.trim() : undefined,
-      alternativePhoneNumber: alternativePhoneNumber && alternativePhoneNumber.trim() ? alternativePhoneNumber.trim() : null,
-      email: email && email.trim() ? email.toLowerCase().trim() : undefined,
-      alternativeEmail: alternativeEmail ? alternativeEmail.toLowerCase().trim() : '',
-      instruments: parsedInstruments,
-      experienceYears: Number(experienceYears) || 0,
-      qualification: qualification ? qualification.trim() : '',
-      bio: bio ? bio.trim() : '',
-      city: city ? city.trim() : '',
-      state: state ? state.trim() : '',
-      hourlyOrClassRate: finalClassRate,
-      commissionPercentage: finalCommission,
-      payoutType: activePayoutType,
-      status: status === 'Left' ? 'Left' : status === 'Inactive' ? 'Inactive' : 'Active',
-      isActive: isTeacherActive,
-      assignedBatches: parsedBatches,
-      joiningDate: joiningDate ? new Date(joiningDate) : Date.now(),
-      notes: notes ? notes.trim() : '',
-    });
+    let teacher;
+    try {
+      teacher = await Teacher.create({
+        name: name.trim(),
+        avatarUrl: avatarUrl ? avatarUrl.trim() : '',
+        phoneNumber: phoneNumber && phoneNumber.trim() ? phoneNumber.trim() : undefined,
+        alternativePhoneNumber: alternativePhoneNumber && alternativePhoneNumber.trim() ? alternativePhoneNumber.trim() : null,
+        email: email && email.trim() ? email.toLowerCase().trim() : undefined,
+        alternativeEmail: alternativeEmail ? alternativeEmail.toLowerCase().trim() : '',
+        instruments: parsedInstruments,
+        experienceYears: Number(experienceYears) || 0,
+        qualification: qualification ? qualification.trim() : '',
+        bio: bio ? bio.trim() : '',
+        city: city ? city.trim() : '',
+        state: state ? state.trim() : '',
+        hourlyOrClassRate: finalClassRate,
+        commissionPercentage: finalCommission,
+        payoutType: activePayoutType,
+        status: status === 'Left' ? 'Left' : status === 'Inactive' ? 'Inactive' : 'Active',
+        isActive: isTeacherActive,
+        assignedBatches: parsedBatches,
+        joiningDate: joiningDate ? new Date(joiningDate) : Date.now(),
+        passwordHash,
+        passwordUpdatedAt,
+        emailVerified: Boolean(email && email.trim()),
+        notes: notes ? notes.trim() : '',
+      });
+    } catch (createErr) {
+      if (createErr && createErr.code === 11000) {
+        return errorResponse(
+          res,
+          'A teacher account with this mobile number or email already exists.',
+          statusCodes.CONFLICT
+        );
+      }
+      throw createErr;
+    }
 
-    return successResponse(res, { teacher }, 'Teacher created successfully.', statusCodes.CREATED);
+    return successResponse(
+      res,
+      { teacher: sanitizeTeacherRecord(teacher) },
+      'Teacher created successfully.',
+      statusCodes.CREATED
+    );
   } catch (err) {
+    if (err.statusCode) {
+      return errorResponse(res, err.message, err.statusCode);
+    }
     next(err);
   }
 };
@@ -279,6 +338,15 @@ const updateTeacher = async (req, res, next) => {
   try {
     const updateData = { ...req.body };
     delete updateData.recalculatePendingPayouts;
+    delete updateData.passwordHash;
+    delete updateData.passwordUpdatedAt;
+    const incomingPassword = typeof updateData.password === 'string' ? updateData.password : '';
+    delete updateData.password;
+
+    if (incomingPassword.length > 0) {
+      updateData.passwordHash = await hashValidatedTeacherPassword(incomingPassword);
+      updateData.passwordUpdatedAt = new Date();
+    }
 
     if (updateData.name) {
       updateData.name = updateData.name.trim();
@@ -402,12 +470,15 @@ const updateTeacher = async (req, res, next) => {
 
     return successResponse(
       res,
-      { teacher: updated, recalculatedPendingCount },
+      { teacher: sanitizeTeacherRecord(updated), recalculatedPendingCount },
       recalculatedPendingCount > 0
         ? `Teacher updated & ${recalculatedPendingCount} pending payout entry(s) recalculated.`
         : 'Teacher updated successfully.'
     );
   } catch (err) {
+    if (err.statusCode) {
+      return errorResponse(res, err.message, err.statusCode);
+    }
     next(err);
   }
 };

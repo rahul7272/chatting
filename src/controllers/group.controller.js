@@ -63,6 +63,10 @@ const isGroupMutationAllowedForCaller = (group, req) => {
 /**
  * Helper to populate teacher and students with all profile fields from Student and Teacher models
  */
+const STUDENT_PUBLIC_SELECT = 'name fullName avatar avatarUrl profilePic studentLevel status';
+const STUDENT_FULL_SELECT =
+  'name fullName email phoneNumber avatar avatarUrl profilePic enrolledCreditBalance studentLevel status enrollmentNo city state instruments createdAt admissionDate';
+
 const populateTeachersOnly = (query) => {
   return query
     .populate({
@@ -77,12 +81,118 @@ const populateTeachersOnly = (query) => {
     });
 };
 
+const populateMobileListGroup = (query) => {
+  // Keep studentIds as raw IDs here so Mongoose does not drop legacy User refs;
+  // hydrateGroupStudents batch-resolves both Student and User names/avatars afterward.
+  return populateTeachersOnly(query);
+};
+
 const populateGroup = (query) => {
   return populateTeachersOnly(query).populate({
     path: 'studentIds',
     model: 'Student',
-    select: 'name email phoneNumber avatar avatarUrl enrolledCreditBalance studentLevel status enrollmentNo city state instruments createdAt admissionDate',
+    select: STUDENT_FULL_SELECT,
   });
+};
+
+const normalizeResolvedStudentDoc = (doc, includeSensitive = false) => {
+  if (!doc || typeof doc !== 'object') return doc;
+  const plain = doc.toObject ? doc.toObject() : { ...doc };
+  const resolvedName =
+    String(plain.name || plain.fullName || plain.displayName || '').trim() ||
+    'Student';
+  const cleanAvatar = [plain.avatarUrl, plain.avatar, plain.profilePic, plain.photoUrl, plain.photo]
+    .map((v) => (typeof v === 'string' ? v.trim() : ''))
+    .find((v) => v && v !== 'null' && v !== 'undefined' && v !== 'none') || '';
+  const normalized = {
+    _id: plain._id || plain.id,
+    name: resolvedName,
+    avatar: cleanAvatar,
+    avatarUrl: cleanAvatar,
+    profilePic: cleanAvatar,
+    studentLevel: plain.studentLevel || 'Beginner',
+    status: plain.status || 'Active',
+  };
+  if (includeSensitive) {
+    return { ...plain, ...normalized };
+  }
+  return normalized;
+};
+
+/**
+ * Ensures group.studentIds always resolves to named student objects even when
+ * entries were returned as raw IDs or stored in the legacy User collection.
+ */
+const hydrateGroupStudents = async (groupOrGroups, { includeSensitive = false } = {}) => {
+  const isArray = Array.isArray(groupOrGroups);
+  const groups = isArray ? groupOrGroups : (groupOrGroups ? [groupOrGroups] : []);
+  if (groups.length === 0) return groupOrGroups;
+
+  const missingIds = new Set();
+  for (const grp of groups) {
+    if (!grp || !Array.isArray(grp.studentIds)) continue;
+    for (const st of grp.studentIds) {
+      if (!st) continue;
+      if (typeof st === 'string') {
+        if (mongoose.Types.ObjectId.isValid(st)) missingIds.add(st);
+      } else if (typeof st === 'object') {
+        const hasName = String(st.name || st.fullName || st.displayName || '').trim().length > 0;
+        const sid = (st._id || st.id || '').toString();
+        if (!hasName && mongoose.Types.ObjectId.isValid(sid)) {
+          missingIds.add(sid);
+        }
+      }
+    }
+  }
+
+  const lookupMap = new Map();
+  if (missingIds.size > 0) {
+    const ids = Array.from(missingIds);
+    const selectFields = includeSensitive ? STUDENT_FULL_SELECT : STUDENT_PUBLIC_SELECT;
+    try {
+      if (typeof Student?.find === 'function') {
+        const studentDocs = await Student.find({ _id: { $in: ids } }).select(selectFields).lean();
+        for (const doc of studentDocs || []) {
+          lookupMap.set(doc._id.toString(), doc);
+        }
+      }
+    } catch (_) {}
+
+    const remainingIds = ids.filter((id) => !lookupMap.has(id));
+    if (remainingIds.length > 0) {
+      try {
+        if (typeof User?.find === 'function') {
+          const userDocs = await User.find({ _id: { $in: remainingIds } }).select(selectFields).lean();
+          for (const doc of userDocs || []) {
+            lookupMap.set(doc._id.toString(), doc);
+          }
+        }
+      } catch (_) {}
+    }
+  }
+
+  const hydrated = groups.map((grp) => {
+    if (!grp) return grp;
+    const gObj = grp.toObject ? grp.toObject() : { ...grp };
+    if (!Array.isArray(gObj.studentIds)) return gObj;
+
+    gObj.studentIds = gObj.studentIds
+      .filter((st) => Boolean(st))
+      .map((st) => {
+        if (typeof st === 'object' && String(st.name || st.fullName || st.displayName || '').trim()) {
+          return normalizeResolvedStudentDoc(st, includeSensitive);
+        }
+        const sid = (typeof st === 'object' ? (st._id || st.id || st) : st).toString();
+        const found = lookupMap.get(sid);
+        if (found) {
+          return normalizeResolvedStudentDoc(found, includeSensitive);
+        }
+        return st;
+      });
+    return gObj;
+  });
+
+  return isArray ? hydrated : hydrated[0];
 };
 
 /**
@@ -186,18 +296,18 @@ const listGroups = async (req, res, next) => {
     const includeLogs = req.query.includeLogs === 'true';
 
     let groupFindQuery = isMobileList
-      ? populateTeachersOnly(
+      ? populateMobileListGroup(
           Group.find(filter).select(
             '-recordings -resources -announcements -activityLogs -teacherHistory'
           )
         )
-      : populateGroup(
+      : populateTeachersOnly(
           includeLogs
             ? Group.find(filter)
             : Group.find(filter).select('-activityLogs -teacherHistory')
         );
 
-    const [groups, total] = await Promise.all([
+    const [rawGroups, total] = await Promise.all([
       groupFindQuery
         .sort(sortOptions)
         .skip(skip)
@@ -205,6 +315,10 @@ const listGroups = async (req, res, next) => {
         .lean(),
       Group.countDocuments(filter),
     ]);
+
+    const groups = await hydrateGroupStudents(rawGroups, {
+      includeSensitive: !isMobileList,
+    });
 
     const groupIds = groups.map((g) => g._id);
     const currentUserId =
@@ -520,9 +634,10 @@ const createGroup = async (req, res, next) => {
  */
 const getGroupById = async (req, res, next) => {
   try {
-    const group = await populateGroup(Group.findById(req.params.id)).lean();
+    // Hydrate students across both Student and User collections after membership verification
+    const rawGroup = await populateTeachersOnly(Group.findById(req.params.id)).lean();
 
-    if (!group) {
+    if (!rawGroup) {
       return errorResponse(res, 'Group / Batch not found.', statusCodes.NOT_FOUND);
     }
 
@@ -533,13 +648,13 @@ const getGroupById = async (req, res, next) => {
       req.user?.isDevAdmin ||
       req.user?.isApiAdmin;
 
-    if (!isAdminOrManager && HIDDEN_FROM_MOBILE_STATUSES.includes(group.status)) {
+    if (!isAdminOrManager && HIDDEN_FROM_MOBILE_STATUSES.includes(rawGroup.status)) {
       return errorResponse(res, 'Group / Batch not found or unavailable.', statusCodes.NOT_FOUND);
     }
 
     if (!isAdminOrManager) {
       const isMember = chatService.isUserMemberOfGroup(
-        group,
+        rawGroup,
         req.user?.userId,
         userRole,
         req.user?.name || ''
@@ -552,6 +667,10 @@ const getGroupById = async (req, res, next) => {
         );
       }
     }
+
+    const group = await hydrateGroupStudents(rawGroup, {
+      includeSensitive: isAdminOrManager,
+    });
 
     return successResponse(res, { group });
   } catch (err) {

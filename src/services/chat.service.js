@@ -11,6 +11,15 @@ const socketEvents = require('../constants/socketEvents');
 const fcmService = require('./fcm.service');
 const logger = require('../utils/logger');
 
+const extractEntityIdString = (val) => {
+  if (!val) return '';
+  if (typeof val === 'object' && !(val instanceof mongoose.Types.ObjectId)) {
+    const nested = val._id || val.id || val.userId;
+    return nested ? nested.toString() : '';
+  }
+  return val.toString();
+};
+
 class ChatService {
   /**
    * Ensures a batch's lifecycle status & settings permit interactive chat actions.
@@ -35,6 +44,7 @@ class ChatService {
 
   /**
    * Checks whether an authenticated user belongs to a group/batch.
+   * Works seamlessly with both raw ObjectIds/strings and populated documents.
    * Admin & Manager roles always pass.
    */
   isUserMemberOfGroup(group, userId, role = 'STUDENT', userName = '') {
@@ -44,8 +54,11 @@ class ChatService {
 
     const uid = userId.toString();
     if (upperRole === 'TEACHER') {
-      if (group.teacherId && group.teacherId.toString() === uid) return true;
-      if (Array.isArray(group.teacherIds) && group.teacherIds.some((id) => id && id.toString() === uid)) {
+      if (extractEntityIdString(group.teacherId) === uid) return true;
+      if (
+        Array.isArray(group.teacherIds) &&
+        group.teacherIds.some((id) => extractEntityIdString(id) === uid)
+      ) {
         return true;
       }
       if (userName && group.teacherName && group.teacherName.trim().toLowerCase() === userName.trim().toLowerCase()) {
@@ -54,14 +67,14 @@ class ChatService {
       return false;
     }
 
-    if (Array.isArray(group.studentIds) && group.studentIds.some((id) => id && id.toString() === uid)) {
+    if (
+      Array.isArray(group.studentIds) &&
+      group.studentIds.some((id) => extractEntityIdString(id) === uid)
+    ) {
       return true;
     }
     if (Array.isArray(group.members)) {
-      return group.members.some((m) => {
-        const mId = (typeof m === 'object' ? (m._id || m.id || m.userId) : m)?.toString();
-        return mId === uid;
-      });
+      return group.members.some((m) => extractEntityIdString(m) === uid);
     }
     return false;
   }
